@@ -66,12 +66,72 @@ stratascan/
 │   │   └── tbdy2018.py         # Deterministic TBDY 2018 soil class (ZA-ZF) & structured report schema
 │   ├── api/
 │   │   ├── main.py             # FastAPI app, /health, centralized error handlers
-│   │   ├── routes.py           # /pick, /model, /report endpoints
+│   │   ├── routes.py           # /api/v1/pick, /spectrum, /model, /report endpoints
 │   │   └── schemas.py          # Pydantic request/response contracts
+│   ├── viz/
+│   │   ├── spectral.py         # Average FFT power spectrum & single-trace STFT spectrogram
+│   │   └── seismic_plots.py    # Plotly seismograms, XAI panels, t-x/velocity plots, 300 DPI PNG
 │   └── ui/
 │       └── app.py              # Streamlit + Plotly Human-in-the-Loop dashboard
 ├── benchmarks/
-│   └── run_benchmark.py        # Evaluates STA/LTA vs AIC vs Hybrid/ML across SNR buckets
+│   └── run_benchmark.py        # Evaluates STA/LTA vs AIC vs LightGBM vs Hybrid+Physics
 └── tests/
     ├── unit/
     └── integration/
+```
+
+---
+
+## 5. Domain & Scientific Engineering Rules
+
+### 5.1 Geophysical Integrity (`P` vs. `SH` / MASW Separation)
+- **Strict Wave-Type Separation:**
+  - `wave_type="P"` refraction inversion produces **P-wave velocities ($V_p$) only** (`vs_m_s=None`, `is_measured_vs=False`, `is_empirical_estimate=False`).
+  - `wave_type="SH"` refraction inversion (or MASW surface-wave inversion via `DispersionCurve`) produces **directly measured shear-wave velocities ($V_s$)** (`is_measured_vs=True`, `is_empirical_estimate=False`).
+- **No Silent Shortcuts:** Raw $V_p$ models MUST NOT be fed directly into $V_{s30}$ or TBDY 2018 classification (`compute_vs30_from_refraction_model` raises `ValueError`). Any empirical $V_p \to V_s$ conversion requires explicit opt-in (`estimate_vs_from_vp()` + `allow_empirical_vs=True`), MUST be flagged with `is_empirical_estimate=True`, and MUST stamp resulting TBDY 2018 reports as preliminary/non-code-compliant.
+
+### 5.2 Signal Preprocessing, Hybrid Picking & Confidence Scoring
+- **Preprocessing & Channel QC:** Linear/DC detrending, Butler–Russell harmonic (or IIR) 50 Hz mains-hum suppression, configurable Butterworth bandpass (`zero_phase=False` causal and `zero_phase=True` zero-phase), peak/AGC normalization, and robust local/global dead & corrupted channel detection.
+- **Dual-Phase ML & Physics Filter:** Feature extraction computes 39 scale-invariant multi-scale features jointly from both causal (`zero_phase=False`) and zero-phase (`zero_phase=True`) traces to control filter precursor ringing and group-delay bias. A compact native LightGBM model (`models/first_break_lgbm.txt`, <5 MB) is fused with STA/LTA and Maeda AIC, then filtered by a physics-informed velocity-cone consensus + local Theil-Sen + weighted isotonic (PAVA) offset-monotonicity filter.
+- **Confidence & Human-in-the-Loop (HIL):** Every trace outputs a calibrated `[0, 1]` confidence score mapped to `high` / `medium` / `low` alongside an explicit `flagged_reason` (`dead_channel`, `corrupted_channel`, `physics_outlier_corrected`, `low_local_snr`, `picker_disagreement`, `low_ml_confidence`) and supports manual pick overrides.
+
+### 5.3 $V_{s30}$ & Deterministic TBDY 2018 Classification
+- **Harmonic Mean $V_{s30}$:** Exact $V_{s30} = 30 / \sum (h_i / V_{s,i})$ over the top 30 m with exact truncation at 30.0 m. If resolved depth is `< 30 m`, the deepest layer velocity is extrapolated constantly (`extrapolation_method="bottom_layer_constant"`), setting `extrapolated=True`, recording `extrapolated_thickness_m`, and emitting an explicit warning.
+- **TBDY 2018 Table 16.1 Thresholds (100% Deterministic):**
+  - `ZA`: $V_{s30} > 1500\text{ m/s}$
+  - `ZB`: $760 < V_{s30} \le 1500\text{ m/s}$
+  - `ZC`: $360 < V_{s30} \le 760\text{ m/s}$
+  - `ZD`: $180 \le V_{s30} \le 360\text{ m/s}$
+  - `ZE`: $V_{s30} < 180\text{ m/s}$ (or >3 m soft clay with $PI > 20$, $w \ge 40\%$, $c_u < 25\text{ kPa}$)
+  - `ZF`: Mandatory site-specific geotechnical study triggered by liquefaction potential, sensitive/collapsible clay, >3 m peat/organic clay, >8 m high-plasticity ($PI > 50$) clay, or >35 m soft-to-medium clay.
+
+### 5.4 Synthetic Benchmark & Data Leakage Prevention
+- **Realistic Field Degradations:** 2–25 dB variable SNR, causal Ricker and minimum-phase (Berlage) wavelets, 50 Hz mains hum (with 3rd harmonic), random dead/corrupted channels, and far-offset geometric + anelastic attenuation, paired with exact analytical multi-layer refraction ground truth.
+- **Strict Seed Isolation:** LightGBM training (`train_seed=100`, gather space `100_001..`) and validation (`val_seed=200`, gather space `200_001..`) MUST NEVER overlap the held-out benchmark test set (`test_seed=42`). `TrainingConfig` enforces this guard programmatically.
+
+---
+
+## 6. API, Visualization & DevOps Standards
+
+- **Decoupled FastAPI v1 Backend (`src/stratascan/api/`):**
+  - `GET /health`: Service & ML model readiness check.
+  - `POST /api/v1/pick`: Accepts SEG-2/SEG-Y file upload (`multipart/form-data`) or JSON sample/synthetic request, filter settings, and optional manual pick overrides.
+  - `POST /api/v1/spectrum`: Returns raw vs. processed average FFT power spectra and single-trace STFT spectrogram arrays.
+  - `POST /api/v1/model`: Fits 1–3 layer refraction velocity-depth model and computes $V_{s30}$ (enforcing `P` vs. `SH` integrity).
+  - `POST /api/v1/report`: Produces deterministic TBDY 2018 JSON (`TBDY2018Report`) and Markdown summary report.
+  - Centralized JSON error schema (`400`, `422`, `500`) and `structlog` request telemetry (`X-Request-ID`).
+- **Seismic Visualization (`src/stratascan/viz/`):**
+  - Standard geophysical orientation: **`t = 0` at top**, time increasing downward; depth increasing downward.
+  - Interactive Plotly modes (Wiggle + Variable Area, p98-clipped Bipolar Seismic Density, Hybrid, confidence-coded pick overlays, single-trace XAI panel, $t$–$x$ + 2D velocity-depth cross-section with 30 m $V_{s30}$ reference line) plus headless 300 DPI Matplotlib PNG export.
+- **Docker & CI Requirements (Phase 6):**
+  - Lightweight Linux container (`python:3.11-slim`, target image `< 500 MB`) MUST install **`libgomp1`** (`apt-get install -y --no-install-recommends libgomp1`) so LightGBM's OpenMP runtime loads cleanly on Linux.
+  - GitHub Actions CI runs `ruff check .`, `mypy src/`, and `pytest` on every push and pull request.
+
+---
+
+## 7. GitHub, Security & Repository Hygiene Rules
+
+1. **Zero Secrets in Git:** `.env`, private keys, and tokens MUST remain gitignored; commit only `.env.example` with safe non-secret defaults.
+2. **Artifact & Data Size Hygiene:** Ignore `.venv/`, `__pycache__/`, tool caches, large raw/synthetic datasets, and checkpoints. Bundled sample seismic files under `data/sample/` MUST stay `< 2 MB` total. Trained ML artifacts under `models/` MUST stay `< 5 MB` and use safe native serialization (LightGBM `.txt` + `.meta.json`, **no `pickle`/`joblib`** deserialization risk).
+3. **Upload & Input Safety:** Enforce `STRATASCAN_MAX_UPLOAD_MB` upload size limits, validate extensions/headers strictly via ObsPy/Pydantic, write temporary uploads safely with sanitized filenames, and never leak internal tracebacks in HTTP 500 responses.
+4. **Code Quality & Commit Discipline:** Use Conventional Commits (`feat(...)`, `fix(...)`, `test(...)`, `docs(...)`). Every commit pushed to `main` MUST pass `ruff check .`, `mypy src/` (`strict = true`), and `pytest` (unit + integration).

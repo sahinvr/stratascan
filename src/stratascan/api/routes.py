@@ -1,0 +1,580 @@
+"""Versioned FastAPI v1 routes for seismic picking, spectral analysis, modeling, and reporting."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+from pathlib import Path
+from typing import cast
+
+import numpy as np
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import ValidationError
+from starlette.datastructures import UploadFile
+
+from stratascan import __version__
+from stratascan.api.schemas import (
+    FilterParams,
+    HealthResponse,
+    ModelLayerSchema,
+    ModelRequest,
+    ModelResponse,
+    PickRequest,
+    PickResponse,
+    ReportRequest,
+    ReportResponse,
+    SpectrumRequest,
+    SpectrumResponse,
+    SyntheticPresetParams,
+    TracePickItem,
+    Vs30Response,
+)
+from stratascan.config import Settings
+from stratascan.io.reader import (
+    SeismicGather,
+    SeismicValidationError,
+    detect_seismic_format,
+    read_seismic_file,
+)
+from stratascan.io.synthetic import SyntheticConfig, generate_synthetic_gather
+from stratascan.modeling.refraction import (
+    RefractionConfig,
+    estimate_vs_from_vp,
+    fit_refraction_model,
+)
+from stratascan.modeling.vs30 import (
+    Vs30LayerContribution,
+    Vs30Result,
+    VsLayer,
+    compute_vs30,
+    compute_vs30_from_refraction_model,
+)
+from stratascan.picking.ensemble import ConfidenceLevel, EnsembleConfig, pick_gather_ensemble
+from stratascan.picking.features import preprocess_dual_phase
+from stratascan.picking.ml_picker import DEFAULT_MODEL_PATH, LightGBMFirstBreakPicker
+from stratascan.preprocessing.filters import PreprocessingConfig
+from stratascan.standards.tbdy2018 import TBDY2018Report, build_tbdy2018_report
+from stratascan.viz.spectral import compute_average_fft_spectrum, compute_trace_spectrogram
+
+router = APIRouter()
+
+SAMPLE_SEGY_PATH = (
+    Path(__file__).resolve().parents[3] / "data" / "sample" / "sample_refraction_24ch.sgy"
+)
+
+
+def _finite_or_none(value: float) -> float | None:
+    return float(value) if np.isfinite(value) else None
+
+
+def _to_preprocessing_config(params: FilterParams) -> PreprocessingConfig:
+    return PreprocessingConfig(
+        detrend_mode=params.detrend_mode,
+        notch_freq_hz=params.notch_freq_hz,
+        notch_harmonics=params.notch_harmonics,
+        notch_method=params.notch_method,
+        bandpass_low_hz=params.bandpass_low_hz,
+        bandpass_high_hz=params.bandpass_high_hz,
+        bandpass_order=params.bandpass_order,
+        zero_phase=params.zero_phase,
+        normalization=params.normalization,
+        agc_window_s=params.agc_window_s,
+    )
+
+
+def _load_gather_from_source(
+    source: str,
+    synthetic: SyntheticPresetParams,
+    settings: Settings,
+) -> tuple[SeismicGather, str]:
+    if source == "sample":
+        sample_path = SAMPLE_SEGY_PATH
+        if not sample_path.exists():
+            alt = settings.sample_data_dir / "sample_refraction_24ch.sgy"
+            sample_path = alt
+        gather = read_seismic_file(sample_path, max_file_size_mb=float(settings.max_upload_mb))
+        return gather, sample_path.name
+
+    syn = generate_synthetic_gather(
+        SyntheticConfig(
+            n_traces=synthetic.n_traces,
+            near_offset_m=synthetic.near_offset_m,
+            receiver_spacing_m=synthetic.receiver_spacing_m,
+            sampling_rate_hz=synthetic.sampling_rate_hz,
+            record_length_s=synthetic.record_length_s,
+            snr_db=synthetic.snr_db,
+            wavelet_type=synthetic.wavelet_type,
+            dominant_freq_hz=synthetic.dominant_freq_hz,
+            add_mains_hum=synthetic.add_mains_hum,
+            mains_hum_ratio=synthetic.mains_hum_ratio,
+            apply_far_offset_attenuation=synthetic.apply_far_offset_attenuation,
+            seed=synthetic.seed,
+        )
+    )
+    return syn.gather, f"synthetic_snr{synthetic.snr_db:.0f}db_seed{synthetic.seed}"
+
+
+async def _read_uploaded_gather(
+    upload: UploadFile,
+    settings: Settings,
+) -> tuple[SeismicGather, str]:
+    raw_name = upload.filename or "upload.sgy"
+    safe_name = Path(raw_name).name
+    if not safe_name:
+        raise SeismicValidationError("Uploaded file must have a valid filename.")
+
+    # Validate extension before reading bytes
+    detect_seismic_format(Path(safe_name))
+
+    max_bytes = settings.max_upload_mb * 1024 * 1024
+    payload = await upload.read(max_bytes + 1)
+    if len(payload) == 0:
+        raise SeismicValidationError("Uploaded seismic file is empty.")
+    if len(payload) > max_bytes:
+        raise SeismicValidationError(
+            f"Uploaded file exceeds maximum allowed size ({settings.max_upload_mb} MB)."
+        )
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_path = Path(tmp_dir) / safe_name
+        tmp_path.write_bytes(payload)
+        gather = read_seismic_file(tmp_path, max_file_size_mb=float(settings.max_upload_mb))
+
+    return gather, safe_name
+
+
+async def _parse_pick_input(
+    request: Request,
+    settings: Settings,
+) -> tuple[SeismicGather, str, PickRequest]:
+    content_type = request.headers.get("content-type", "").lower()
+
+    if "multipart/form-data" in content_type:
+        form = await request.form()
+        raw_options = form.get("options")
+        if isinstance(raw_options, str) and raw_options.strip():
+            try:
+                opts = PickRequest.model_validate_json(raw_options)
+            except ValidationError as exc:
+                raise HTTPException(status_code=422, detail=exc.errors()) from exc
+        else:
+            opts = PickRequest()
+
+        uploaded = form.get("file")
+        if isinstance(uploaded, UploadFile):
+            gather, source_name = await _read_uploaded_gather(uploaded, settings)
+            return gather, source_name, opts
+
+        gather, source_name = _load_gather_from_source(opts.source, opts.synthetic, settings)
+        return gather, source_name, opts
+
+    # Default JSON mode (empty body falls back to PickRequest defaults)
+    body_bytes = await request.body()
+    if body_bytes.strip():
+        try:
+            payload = json.loads(body_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
+        opts = PickRequest.model_validate(payload)
+    else:
+        opts = PickRequest()
+
+    gather, source_name = _load_gather_from_source(opts.source, opts.synthetic, settings)
+    return gather, source_name, opts
+
+
+async def _parse_spectrum_input(
+    request: Request,
+    settings: Settings,
+) -> tuple[SeismicGather, str, SpectrumRequest]:
+    content_type = request.headers.get("content-type", "").lower()
+
+    if "multipart/form-data" in content_type:
+        form = await request.form()
+        raw_options = form.get("options")
+        if isinstance(raw_options, str) and raw_options.strip():
+            try:
+                opts = SpectrumRequest.model_validate_json(raw_options)
+            except ValidationError as exc:
+                raise HTTPException(status_code=422, detail=exc.errors()) from exc
+        else:
+            opts = SpectrumRequest()
+
+        uploaded = form.get("file")
+        if isinstance(uploaded, UploadFile):
+            gather, source_name = await _read_uploaded_gather(uploaded, settings)
+            return gather, source_name, opts
+
+        gather, source_name = _load_gather_from_source(opts.source, opts.synthetic, settings)
+        return gather, source_name, opts
+
+    body_bytes = await request.body()
+    if body_bytes.strip():
+        try:
+            payload = json.loads(body_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
+        opts = SpectrumRequest.model_validate(payload)
+    else:
+        opts = SpectrumRequest()
+
+    gather, source_name = _load_gather_from_source(opts.source, opts.synthetic, settings)
+    return gather, source_name, opts
+
+
+def _render_markdown_report(report: TBDY2018Report) -> str:
+    """Format a deterministic engineering Markdown summary from `TBDY2018Report`."""
+    cls = report.classification
+    lines = [
+        f"# StrataScan Geotechnical Site Report ({report.standard})",
+        "",
+        f"- **Site ID:** {report.site_id or 'Unspecified'}",
+        f"- **Local Soil Class:** **{cls.soil_class.value}** (`{cls.vs30_threshold_rule}`)",
+        f"- **Description (TR):** {cls.description_tr}",
+        f"- **Description (EN):** {cls.description_en}",
+        f"- **Vs30:** `{report.vs30_m_s:.1f} m/s` "
+        f"(Resolved depth: `{report.resolved_depth_m:.1f} m`)",
+        f"- **Extrapolated to 30 m:** `{'Yes' if report.extrapolated_to_30m else 'No'}` "
+        f"(`{report.extrapolation_method}`, `+{report.extrapolated_thickness_m:.1f} m`)",
+        f"- **Compliance Status:** `{report.code_compliance_status}`",
+        f"- **Site-Specific Study Required (ZF):** "
+        f"`{'YES' if cls.requires_site_specific_study else 'NO'}`",
+    ]
+    if report.layers:
+        lines.extend(
+            [
+                "",
+                "## Velocity Profile Layers",
+                "",
+                "| Layer | Top (m) | Bottom (m) | Thickness (m) | Vs (m/s) | Measured Vs |",
+                "| ---: | ---: | ---: | ---: | ---: | :---: |",
+            ]
+        )
+        for layer in report.layers:
+            bot = (
+                f"{layer.bottom_depth_m:.2f}"
+                if layer.bottom_depth_m is not None
+                else "half-space"
+            )
+            thk = f"{layer.thickness_m:.2f}" if layer.thickness_m is not None else "-"
+            vs = f"{layer.vs_m_s:.1f}" if layer.vs_m_s is not None else "-"
+            lines.append(
+                f"| {layer.layer_index} | {layer.top_depth_m:.2f} | {bot} | {thk} | {vs} | "
+                f"{'Yes' if layer.is_measured_vs else 'No'} |"
+            )
+
+    if report.warnings:
+        lines.extend(["", "## Engineering Warnings", ""])
+        for warning in report.warnings:
+            lines.append(f"- {warning}")
+
+    return "\n".join(lines) + "\n"
+
+
+@router.get("/health", response_model=HealthResponse, tags=["system"])
+async def health_check(request: Request) -> HealthResponse:
+    """Return service health and LightGBM model readiness."""
+    settings = cast(Settings, request.app.state.settings)
+    picker = cast(LightGBMFirstBreakPicker | None, request.app.state.ml_picker)
+    return HealthResponse(
+        status="ok",
+        version=__version__,
+        environment=settings.env,
+        model_loaded=picker is not None,
+        model_path=str(DEFAULT_MODEL_PATH),
+    )
+
+
+@router.post("/api/v1/pick", response_model=PickResponse, tags=["picking"])
+async def pick_first_breaks(request: Request) -> PickResponse:
+    """Run dual-phase preprocessing and Hybrid+Physics first-break picking.
+
+    Accepts either `application/json` (for bundled sample / synthetic data) or
+    `multipart/form-data` (`file` SEG-2/SEG-Y upload + optional `options` JSON field).
+    """
+    settings = cast(Settings, request.app.state.settings)
+    picker = cast(LightGBMFirstBreakPicker | None, request.app.state.ml_picker)
+    if picker is None:
+        raise HTTPException(status_code=503, detail="LightGBM model artifact is not loaded.")
+
+    gather, source_name, opts = await _parse_pick_input(request, settings)
+    prep_cfg = _to_preprocessing_config(opts.filters)
+    ens_res = pick_gather_ensemble(
+        gather,
+        config=EnsembleConfig(prep_config=prep_cfg),
+        ml_picker=picker,
+    )
+
+    # Validate manual overrides indices and bounds
+    max_time_ms = gather.duration_s * 1000.0
+    for tr_idx, ov_ms in opts.manual_overrides_ms.items():
+        if tr_idx < 0 or tr_idx >= gather.n_traces:
+            raise ValueError(
+                f"Manual override trace index {tr_idx} out of range [0, {gather.n_traces - 1}]."
+            )
+        if not np.isfinite(ov_ms) or ov_ms < 0.0 or ov_ms > max_time_ms:
+            raise ValueError(
+                f"Manual override time {ov_ms} ms for trace {tr_idx} "
+                f"must lie in [0, {max_time_ms:.2f}]."
+            )
+
+    items: list[TracePickItem] = []
+    for i in range(gather.n_traces):
+        is_override = i in opts.manual_overrides_ms
+        if is_override:
+            final_ms: float | None = float(opts.manual_overrides_ms[i])
+            conf_score = 1.0
+            conf_level = "high"
+            reason: str | None = "manual_hil_override"
+        else:
+            raw_final = float(ens_res.pick_times_s[i])
+            final_ms = (raw_final * 1000.0) if np.isfinite(raw_final) else None
+            conf_score = float(ens_res.confidence_scores[i])
+            conf_level = ens_res.confidence_levels[i]
+            reason = ens_res.flagged_reasons[i]
+
+        sta_t = float(ens_res.sta_lta_result.pick_times_s[i])
+        aic_t = float(ens_res.aic_result.pick_times_s[i])
+        ml_t = float(ens_res.ml_result.picks.pick_times_s[i])
+
+        items.append(
+            TracePickItem(
+                trace_index=i,
+                offset_m=_finite_or_none(float(gather.offsets_m[i])),
+                sta_lta_ms=(sta_t * 1000.0) if np.isfinite(sta_t) else None,
+                aic_ms=(aic_t * 1000.0) if np.isfinite(aic_t) else None,
+                ml_ms=(ml_t * 1000.0) if np.isfinite(ml_t) else None,
+                final_pick_ms=final_ms,
+                confidence_score=conf_score,
+                confidence_level=cast(ConfidenceLevel, conf_level),
+                flagged_reason=reason,
+                local_snr_db=_finite_or_none(float(ens_res.local_snr_db[i])),
+                physics_residual_ms=_finite_or_none(float(ens_res.physics_residuals_ms[i])),
+                is_manual_override=is_override,
+            )
+        )
+
+    raw_traces_out: list[list[float]] | None = None
+    proc_traces_out: list[list[float]] | None = None
+    ml_probs_out: list[list[float]] | None = None
+    if opts.include_waveforms:
+        _, prep_zp = preprocess_dual_phase(gather, prep_cfg)
+        raw_traces_out = np.round(gather.traces, 6).tolist()
+        proc_traces_out = np.round(prep_zp.gather.traces, 6).tolist()
+        ml_probs_out = np.round(ens_res.ml_result.probabilities, 4).tolist()
+
+    return PickResponse(
+        source_name=source_name,
+        file_format=gather.file_format,
+        n_traces=gather.n_traces,
+        n_samples=gather.n_samples,
+        sampling_rate_hz=gather.sampling_rate_hz,
+        offsets_m=[_finite_or_none(float(x)) for x in gather.offsets_m],
+        dead_trace_indices=list(ens_res.qc.dead_indices),
+        corrupted_trace_indices=list(ens_res.qc.corrupted_indices),
+        picks=items,
+        warnings=list(gather.warnings),
+        raw_traces=raw_traces_out,
+        processed_traces=proc_traces_out,
+        ml_probabilities=ml_probs_out,
+    )
+
+
+@router.post("/api/v1/spectrum", response_model=SpectrumResponse, tags=["spectral"])
+async def compute_spectrum_endpoint(request: Request) -> SpectrumResponse:
+    """Compute gather-averaged raw vs. processed FFT power spectra and single-trace STFT."""
+    settings = cast(Settings, request.app.state.settings)
+    gather, source_name, opts = await _parse_spectrum_input(request, settings)
+
+    if opts.trace_index >= gather.n_traces:
+        raise ValueError(
+            f"trace_index ({opts.trace_index}) out of range "
+            f"for gather with {gather.n_traces} traces."
+        )
+
+    prep_cfg = _to_preprocessing_config(opts.filters)
+    _, prep_zp = preprocess_dual_phase(gather, prep_cfg)
+
+    avg_spec = compute_average_fft_spectrum(
+        gather.traces,
+        prep_zp.gather.traces,
+        sampling_rate_hz=gather.sampling_rate_hz,
+        valid_mask=prep_zp.qc.valid_mask,
+        max_freq_hz=opts.max_freq_hz,
+    )
+    stft = compute_trace_spectrogram(
+        prep_zp.gather.traces[opts.trace_index],
+        sampling_rate_hz=gather.sampling_rate_hz,
+        trace_index=opts.trace_index,
+        max_freq_hz=opts.max_freq_hz,
+    )
+
+    return SpectrumResponse(
+        source_name=source_name,
+        sampling_rate_hz=gather.sampling_rate_hz,
+        n_traces_used=avg_spec.n_traces_used,
+        frequencies_hz=np.round(avg_spec.frequencies_hz, 3).tolist(),
+        raw_power_db=np.round(avg_spec.raw_power_db, 3).tolist(),
+        processed_power_db=np.round(avg_spec.processed_power_db, 3).tolist(),
+        dominant_freq_raw_hz=avg_spec.dominant_freq_raw_hz,
+        dominant_freq_processed_hz=avg_spec.dominant_freq_processed_hz,
+        spectrogram_trace_index=stft.trace_index,
+        spectrogram_times_ms=np.round(stft.times_s * 1000.0, 3).tolist(),
+        spectrogram_frequencies_hz=np.round(stft.frequencies_hz, 3).tolist(),
+        spectrogram_power_db=np.round(stft.power_db, 2).tolist(),
+    )
+
+
+@router.post("/api/v1/model", response_model=ModelResponse, tags=["modeling"])
+async def fit_velocity_model_endpoint(payload: ModelRequest) -> ModelResponse:
+    """Fit 1-3 layer refraction velocity-depth model and compute Vs30 respecting wave_type."""
+    offsets = np.asarray(payload.offsets_m, dtype=np.float64)
+    picks_s = np.asarray(
+        [float(t) / 1000.0 if t is not None else float("nan") for t in payload.pick_times_ms],
+        dtype=np.float64,
+    )
+    valid_mask = (
+        np.asarray(payload.valid_mask, dtype=np.bool_)
+        if payload.valid_mask is not None
+        else None
+    )
+
+    ref_cfg = RefractionConfig(
+        n_layers=payload.n_layers,
+        trigger_delay_s=payload.trigger_delay_s,
+    )
+    model = fit_refraction_model(
+        offsets_m=offsets,
+        pick_times_s=picks_s,
+        wave_type=payload.wave_type,
+        valid_mask=valid_mask,
+        config=ref_cfg,
+    )
+
+    vs30_out: Vs30Response | None = None
+    if payload.wave_type == "SH":
+        vs30_res = compute_vs30_from_refraction_model(model)
+        vs30_out = Vs30Response(
+            vs30_m_s=vs30_res.vs30_m_s,
+            resolved_depth_m=vs30_res.resolved_depth_m,
+            extrapolated=vs30_res.extrapolated,
+            extrapolated_thickness_m=vs30_res.extrapolated_thickness_m,
+            extrapolation_method=vs30_res.extrapolation_method,
+            is_measured_vs=vs30_res.is_measured_vs,
+            is_empirical_estimate=vs30_res.is_empirical_estimate,
+            warnings=list(vs30_res.warnings),
+        )
+    elif payload.allow_empirical_vs:
+        model = estimate_vs_from_vp(
+            model,
+            vp_vs_ratio=payload.vp_vs_ratio,
+            poisson_ratio=payload.poisson_ratio,
+        )
+        vs30_res = compute_vs30_from_refraction_model(model, allow_empirical_vs=True)
+        vs30_out = Vs30Response(
+            vs30_m_s=vs30_res.vs30_m_s,
+            resolved_depth_m=vs30_res.resolved_depth_m,
+            extrapolated=vs30_res.extrapolated,
+            extrapolated_thickness_m=vs30_res.extrapolated_thickness_m,
+            extrapolation_method=vs30_res.extrapolation_method,
+            is_measured_vs=vs30_res.is_measured_vs,
+            is_empirical_estimate=vs30_res.is_empirical_estimate,
+            warnings=list(vs30_res.warnings),
+        )
+
+    layers_out = [
+        ModelLayerSchema(
+            layer_index=layer.layer_index,
+            wave_type=layer.wave_type,
+            velocity_m_s=layer.velocity_m_s,
+            thickness_m=layer.thickness_m,
+            top_depth_m=layer.top_depth_m,
+            bottom_depth_m=layer.bottom_depth_m,
+            intercept_time_s=layer.intercept_time_s,
+            vp_m_s=layer.vp_m_s,
+            vs_m_s=layer.vs_m_s,
+            is_measured_vs=layer.is_measured_vs,
+            is_empirical_estimate=layer.is_empirical_estimate,
+        )
+        for layer in model.layers
+    ]
+
+    return ModelResponse(
+        wave_type=model.wave_type,
+        n_layers=model.n_layers,
+        resolved_depth_m=model.resolved_depth_m,
+        trigger_delay_s=model.trigger_delay_s,
+        crossover_distances_m=list(model.crossover_distances_m),
+        offsets_m=model.offsets_m.tolist(),
+        observed_times_ms=(model.observed_times_s * 1000.0).tolist(),
+        predicted_times_ms=(model.predicted_times_s * 1000.0).tolist(),
+        layer_assignments=[int(x) for x in model.layer_assignments],
+        rmse_ms=model.rmse_ms,
+        mae_ms=model.mae_ms,
+        r_squared=model.r_squared,
+        is_measured_vs=model.is_measured_vs,
+        is_empirical_estimate=model.is_empirical_estimate,
+        layers=layers_out,
+        vs30=vs30_out,
+        warnings=list(model.warnings),
+    )
+
+
+@router.post("/api/v1/report", response_model=ReportResponse, tags=["standards"])
+async def generate_tbdy2018_report_endpoint(payload: ReportRequest) -> ReportResponse:
+    """Produce deterministic TBDY 2018 JSON report and Markdown engineering summary."""
+    if payload.layers:
+        vs_layers = [
+            VsLayer(thickness_m=layer.thickness_m, vs_m_s=layer.vs_m_s)
+            for layer in payload.layers
+        ]
+        vs30_res = compute_vs30(
+            vs_layers,
+            is_measured_vs=payload.is_measured_vs,
+            is_empirical_estimate=payload.is_empirical_estimate,
+        )
+    else:
+        assert payload.vs30_m_s is not None
+        extrap = payload.resolved_depth_m < 30.0
+        extrap_thick = max(30.0 - payload.resolved_depth_m, 0.0) if extrap else 0.0
+        warns: list[str] = []
+        if extrap:
+            warns.append(
+                f"Resolved depth ({payload.resolved_depth_m:.2f} m) is shallower than 30.0 m; "
+                f"extrapolated across {extrap_thick:.2f} m."
+            )
+        if payload.is_empirical_estimate or not payload.is_measured_vs:
+            warns.append("Vs30 derived from empirical estimate, not direct SH/MASW measurement.")
+        vs30_res = Vs30Result(
+            vs30_m_s=payload.vs30_m_s,
+            target_depth_m=30.0,
+            resolved_depth_m=payload.resolved_depth_m,
+            total_travel_time_s=30.0 / payload.vs30_m_s,
+            extrapolated=extrap,
+            extrapolated_thickness_m=extrap_thick,
+            extrapolation_method="bottom_layer_constant" if extrap else "none",
+            contributions=(
+                Vs30LayerContribution(
+                    layer_index=1,
+                    top_depth_m=0.0,
+                    bottom_depth_m=30.0,
+                    thickness_used_m=30.0,
+                    vs_m_s=payload.vs30_m_s,
+                    travel_time_s=30.0 / payload.vs30_m_s,
+                    is_extrapolated=extrap,
+                ),
+            ),
+            is_measured_vs=payload.is_measured_vs and not payload.is_empirical_estimate,
+            is_empirical_estimate=payload.is_empirical_estimate,
+            warnings=tuple(warns),
+        )
+
+    report = build_tbdy2018_report(
+        vs30_res,
+        special_conditions=payload.special_conditions,
+        site_id=payload.site_id,
+    )
+    return ReportResponse(
+        report=report,
+        markdown_summary=_render_markdown_report(report),
+    )

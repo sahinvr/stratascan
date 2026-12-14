@@ -1,0 +1,264 @@
+"""Integration tests for all StrataScan FastAPI v1 endpoints and centralized error handling."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from stratascan.api.main import create_app
+from stratascan.config import Settings
+from stratascan.modeling.refraction import forward_refraction_traveltimes
+
+SAMPLE_SEGY_PATH = (
+    Path(__file__).resolve().parents[2] / "data" / "sample" / "sample_refraction_24ch.sgy"
+)
+
+
+@pytest.fixture(scope="module")
+def client() -> TestClient:
+    """Reusable FastAPI TestClient backed by httpx."""
+    settings = Settings(_env_file=None, env="test", log_level="WARNING")  # type: ignore[call-arg]
+    app = create_app(settings=settings)
+    return TestClient(app, raise_server_exceptions=False)
+
+
+def test_health_endpoint(client: TestClient) -> None:
+    """GET /health should report ok, loaded LightGBM artifact, and X-Request-ID header."""
+    resp = client.get("/health")
+    assert resp.status_code == 200
+    assert "X-Request-ID" in resp.headers
+    body = resp.json()
+    assert body["status"] == "ok"
+    assert body["model_loaded"] is True
+    assert body["environment"] == "test"
+
+
+def test_pick_endpoint_sample_and_manual_override(client: TestClient) -> None:
+    """POST /api/v1/pick on bundled sample SEG-Y should detect dead trace and apply HIL override."""
+    resp = client.post(
+        "/api/v1/pick",
+        json={
+            "source": "sample",
+            "manual_overrides_ms": {"3": 33.5},
+            "include_waveforms": True,
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["n_traces"] == 24
+    assert body["dead_trace_indices"] == [11]
+    assert len(body["picks"]) == 24
+    assert body["raw_traces"] is not None
+    assert body["processed_traces"] is not None
+    assert body["ml_probabilities"] is not None
+
+    # Trace 3 manual override respected
+    p3 = body["picks"][3]
+    assert p3["is_manual_override"] is True
+    assert p3["final_pick_ms"] == pytest.approx(33.5)
+    assert p3["confidence_level"] == "high"
+    assert p3["flagged_reason"] == "manual_hil_override"
+
+    # Trace 11 dead channel flagged
+    p11 = body["picks"][11]
+    assert p11["final_pick_ms"] is None
+    assert p11["flagged_reason"] == "dead_channel"
+
+
+def test_pick_endpoint_multipart_segy_upload_and_synthetic(client: TestClient) -> None:
+    """POST /api/v1/pick should accept multipart SEG-Y file uploads and synthetic JSON requests."""
+    segy_bytes = SAMPLE_SEGY_PATH.read_bytes()
+    options_json = json.dumps({"filters": {"notch_freq_hz": 50.0, "zero_phase": True}})
+    resp = client.post(
+        "/api/v1/pick",
+        files={"file": ("field_shot.sgy", segy_bytes, "application/octet-stream")},
+        data={"options": options_json},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["source_name"] == "field_shot.sgy"
+    assert body["file_format"] == "SEGY"
+    assert body["n_traces"] == 24
+
+    # Synthetic JSON mode
+    syn_resp = client.post(
+        "/api/v1/pick",
+        json={
+            "source": "synthetic",
+            "synthetic": {"n_traces": 16, "snr_db": 15.0, "seed": 999},
+        },
+    )
+    assert syn_resp.status_code == 200
+    assert syn_resp.json()["n_traces"] == 16
+
+
+def test_spectrum_endpoint_fft_and_stft(client: TestClient) -> None:
+    """POST /api/v1/spectrum should return average FFT power spectra and single-trace STFT."""
+    resp = client.post(
+        "/api/v1/spectrum",
+        json={"source": "sample", "trace_index": 2, "max_freq_hz": 200.0},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["n_traces_used"] == 23
+    assert body["spectrogram_trace_index"] == 2
+    assert len(body["frequencies_hz"]) == len(body["raw_power_db"])
+    assert len(body["frequencies_hz"]) == len(body["processed_power_db"])
+    assert len(body["spectrogram_power_db"]) == len(body["spectrogram_frequencies_hz"])
+    assert len(body["spectrogram_power_db"][0]) == len(body["spectrogram_times_ms"])
+
+
+def test_model_endpoint_strict_p_vs_sh_and_empirical_opt_in(client: TestClient) -> None:
+    """POST /api/v1/model must separate P-wave Vp from SH measured Vs and flag empirical Vs."""
+    offsets = np.arange(2.0, 50.0, 2.0, dtype=np.float64)
+    t_p, _, _ = forward_refraction_traveltimes(offsets, (480.0, 1550.0), (5.0,))
+
+    # 1. P-wave default: Vp layers only, vs30 must be None
+    resp_p = client.post(
+        "/api/v1/model",
+        json={
+            "offsets_m": offsets.tolist(),
+            "pick_times_ms": (t_p * 1000.0).tolist(),
+            "wave_type": "P",
+            "n_layers": 2,
+            "trigger_delay_s": 0.0,
+        },
+    )
+    assert resp_p.status_code == 200
+    body_p = resp_p.json()
+    assert body_p["wave_type"] == "P"
+    assert body_p["n_layers"] == 2
+    assert body_p["vs30"] is None
+    assert body_p["is_measured_vs"] is False
+    assert body_p["is_empirical_estimate"] is False
+    assert body_p["layers"][0]["vp_m_s"] == pytest.approx(480.0, rel=0.02)
+    assert body_p["layers"][0]["vs_m_s"] is None
+
+    # 2. P-wave with explicit empirical opt-in
+    resp_emp = client.post(
+        "/api/v1/model",
+        json={
+            "offsets_m": offsets.tolist(),
+            "pick_times_ms": (t_p * 1000.0).tolist(),
+            "wave_type": "P",
+            "n_layers": 2,
+            "trigger_delay_s": 0.0,
+            "allow_empirical_vs": True,
+            "vp_vs_ratio": 2.0,
+        },
+    )
+    assert resp_emp.status_code == 200
+    body_emp = resp_emp.json()
+    assert body_emp["is_empirical_estimate"] is True
+    assert body_emp["vs30"] is not None
+    assert body_emp["vs30"]["is_empirical_estimate"] is True
+    assert body_emp["vs30"]["is_measured_vs"] is False
+
+    # 3. SH-wave measured Vs -> directly computes Vs30
+    t_sh, _, _ = forward_refraction_traveltimes(offsets, (240.0, 720.0), (6.0,))
+    resp_sh = client.post(
+        "/api/v1/model",
+        json={
+            "offsets_m": offsets.tolist(),
+            "pick_times_ms": (t_sh * 1000.0).tolist(),
+            "wave_type": "SH",
+            "n_layers": 2,
+            "trigger_delay_s": 0.0,
+        },
+    )
+    assert resp_sh.status_code == 200
+    body_sh = resp_sh.json()
+    assert body_sh["is_measured_vs"] is True
+    assert body_sh["vs30"] is not None
+    assert body_sh["vs30"]["is_measured_vs"] is True
+    assert body_sh["vs30"]["extrapolated"] is True
+
+
+def test_report_endpoint_tbdy2018_json_and_markdown(client: TestClient) -> None:
+    """POST /api/v1/report should return deterministic TBDY 2018 JSON and Markdown summary."""
+    resp = client.post(
+        "/api/v1/report",
+        json={
+            "site_id": "IST-04",
+            "layers": [
+                {"thickness_m": 10.0, "vs_m_s": 280.0},
+                {"thickness_m": 20.0, "vs_m_s": 560.0},
+            ],
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["report"]["site_id"] == "IST-04"
+    assert body["report"]["classification"]["soil_class"] == "ZC"
+    assert body["report"]["code_compliance_status"] == "measured_vs_full_30m_compliant"
+    assert "IST-04" in body["markdown_summary"]
+    assert "**ZC**" in body["markdown_summary"]
+
+    # ZF trigger scenario
+    resp_zf = client.post(
+        "/api/v1/report",
+        json={
+            "vs30_m_s": 420.0,
+            "special_conditions": {"liquefaction_potential": True},
+        },
+    )
+    assert resp_zf.status_code == 200
+    assert resp_zf.json()["report"]["classification"]["soil_class"] == "ZF"
+    assert resp_zf.json()["report"]["classification"]["requires_site_specific_study"] is True
+
+
+def test_centralized_error_handling_400_422_and_500(client: TestClient) -> None:
+    """API must return consistent ErrorResponse JSON for 400, 422, and 500 error cases."""
+    # 422 schema validation error (mismatched lengths in /api/v1/model)
+    r422 = client.post(
+        "/api/v1/model",
+        json={"offsets_m": [2.0, 4.0, 6.0], "pick_times_ms": [10.0, 20.0]},
+    )
+    assert r422.status_code == 422
+    b422 = r422.json()
+    assert b422["error_code"] == "validation_error"
+    assert b422["request_id"] is not None
+
+    # 400 unsupported file extension upload
+    r400_ext = client.post(
+        "/api/v1/pick",
+        files={"file": ("bad.csv", b"1,2,3", "text/csv")},
+    )
+    assert r400_ext.status_code == 400
+    assert r400_ext.json()["error_code"] == "unsupported_format"
+
+    # 400 corrupt SEG-Y payload
+    r400_corrupt = client.post(
+        "/api/v1/pick",
+        files={"file": ("corrupt.sgy", b"not-a-segy-file", "application/octet-stream")},
+    )
+    assert r400_corrupt.status_code == 400
+    assert r400_corrupt.json()["error_code"] == "seismic_io_error"
+
+    # 400 out-of-range trace_index in /api/v1/spectrum
+    r400_idx = client.post(
+        "/api/v1/spectrum",
+        json={"source": "sample", "trace_index": 99},
+    )
+    assert r400_idx.status_code == 400
+    assert r400_idx.json()["error_code"] == "bad_request"
+
+    # 500 unhandled exception returns safe JSON without leaking traceback
+    app = create_app(Settings(_env_file=None, env="test", log_level="CRITICAL"))  # type: ignore[call-arg]
+    assert isinstance(app, FastAPI)
+
+    @app.get("/_boom")
+    async def _boom() -> None:
+        raise RuntimeError("sensitive internal detail")
+
+    boom_client = TestClient(app, raise_server_exceptions=False)
+    r500 = boom_client.get("/_boom")
+    assert r500.status_code == 500
+    b500 = r500.json()
+    assert b500["error_code"] == "internal_server_error"
+    assert "sensitive internal detail" not in b500["message"]

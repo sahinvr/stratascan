@@ -1,0 +1,192 @@
+"""Unit tests for FFT/STFT spectral utilities and Plotly/Matplotlib seismic visualizations."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import plotly.graph_objects as go
+import pytest
+
+from stratascan.io.synthetic import LayerModel, SyntheticConfig, generate_synthetic_gather
+from stratascan.modeling.refraction import RefractionConfig, fit_refraction_model
+from stratascan.modeling.vs30 import VsLayer, compute_vs30
+from stratascan.picking.ensemble import pick_gather_ensemble
+from stratascan.preprocessing.filters import PreprocessingConfig, preprocess_gather
+from stratascan.viz.seismic_plots import (
+    SeismicDisplayConfig,
+    SeismicViewMode,
+    export_gather_png,
+    plot_average_spectrum,
+    plot_seismic_gather,
+    plot_single_trace_xai,
+    plot_tx_and_velocity_model,
+)
+from stratascan.viz.spectral import (
+    compute_average_fft_spectrum,
+    compute_trace_spectrogram,
+)
+
+
+def test_average_fft_spectrum_shows_50hz_notch_suppression() -> None:
+    """Average FFT spectrum should detect 50 Hz hum in raw data and suppression after notch."""
+    syn = generate_synthetic_gather(
+        SyntheticConfig(
+            n_traces=12,
+            record_length_s=0.5,
+            dominant_freq_hz=95.0,
+            snr_db=18.0,
+            add_mains_hum=True,
+            mains_freq_hz=50.0,
+            mains_hum_ratio=0.50,
+            apply_far_offset_attenuation=False,
+            dead_trace_indices=(4,),
+            corrupted_trace_indices=(),
+            seed=808,
+        )
+    )
+    prep = preprocess_gather(syn.gather, PreprocessingConfig(notch_freq_hz=50.0))
+    spec = compute_average_fft_spectrum(
+        syn.gather.traces,
+        prep.gather.traces,
+        sampling_rate_hz=syn.gather.sampling_rate_hz,
+        valid_mask=prep.qc.valid_mask,
+        max_freq_hz=250.0,
+    )
+
+    assert spec.n_traces_used == 11  # Dead trace excluded
+    assert spec.frequencies_hz[0] == pytest.approx(0.0)
+    assert spec.frequencies_hz[-1] <= 250.0
+    assert np.all(np.isfinite(spec.raw_power_db))
+    assert np.all(np.isfinite(spec.processed_power_db))
+
+    idx_50 = int(np.argmin(np.abs(spec.frequencies_hz - 50.0)))
+    assert spec.processed_power_db[idx_50] < spec.raw_power_db[idx_50] - 10.0
+
+    fig = plot_average_spectrum(spec)
+    assert isinstance(fig, go.Figure)
+    assert len(fig.data) == 2
+
+
+def test_compute_trace_spectrogram_dimensions_and_bounds() -> None:
+    """STFT spectrogram should return valid frequency/time grids and dB <= 0.0."""
+    syn = generate_synthetic_gather(
+        SyntheticConfig(n_traces=4, snr_db=15.0, dead_trace_indices=(), seed=809)
+    )
+    stft = compute_trace_spectrogram(
+        syn.gather.traces[0],
+        sampling_rate_hz=syn.gather.sampling_rate_hz,
+        trace_index=0,
+        max_freq_hz=200.0,
+    )
+    assert stft.power_db.shape == (stft.frequencies_hz.size, stft.times_s.size)
+    assert stft.frequencies_hz[-1] <= 200.0
+    assert float(np.max(stft.power_db)) == pytest.approx(0.0, abs=1e-6)
+    assert np.all(np.isfinite(stft.power_db))
+
+
+@pytest.mark.parametrize("view_mode", ["wiggle", "density", "hybrid"])
+def test_plot_seismic_gather_modes_orientation_and_overlays(view_mode: SeismicViewMode) -> None:
+    """All 3 seismogram view modes orient t=0 at top and include pick/override overlays."""
+    syn = generate_synthetic_gather(
+        SyntheticConfig(
+            n_traces=12,
+            snr_db=14.0,
+            dead_trace_indices=(5,),
+            corrupted_trace_indices=(),
+            seed=810,
+        )
+    )
+    ens = pick_gather_ensemble(syn.gather)
+    cfg = SeismicDisplayConfig(
+        view_mode=view_mode,
+        gain=1.2,
+        clip_percentile=98.0,
+        time_window_ms=(0.0, 150.0),
+    )
+    fig = plot_seismic_gather(
+        syn.gather,
+        ensemble_result=ens,
+        display_config=cfg,
+        manual_overrides_ms={3: 35.0},
+    )
+
+    assert isinstance(fig, go.Figure)
+    # Geophysical convention: t = 0 at top -> y-axis range is [t_max, t_min]
+    y_range = list(fig.layout.yaxis.range)
+    assert y_range[0] > y_range[1]
+    assert y_range[0] == pytest.approx(150.0)
+    assert y_range[1] == pytest.approx(0.0)
+
+    trace_names = {t.name for t in fig.data if getattr(t, "name", None)}
+    assert "STA/LTA" in trace_names
+    assert "AIC" in trace_names
+    assert "Manual HIL Override" in trace_names
+    assert "Dead / Corrupted Channel" in trace_names
+
+
+def test_plot_single_trace_xai_and_tx_velocity_model() -> None:
+    """XAI 4-panel figure and t-x / 2D velocity-depth figure should render with 30 m Vs30 line."""
+    syn = generate_synthetic_gather(
+        SyntheticConfig(
+            n_traces=16,
+            layer_model=LayerModel(velocities_m_s=(420.0, 1300.0), thicknesses_m=(4.5,)),
+            snr_db=16.0,
+            dead_trace_indices=(),
+            corrupted_trace_indices=(),
+            seed=811,
+        )
+    )
+    prep = preprocess_gather(syn.gather)
+    ens = pick_gather_ensemble(syn.gather)
+
+    xai_fig = plot_single_trace_xai(
+        prep.gather.traces[0],
+        sampling_rate_hz=syn.gather.sampling_rate_hz,
+        trace_index=0,
+        trace_raw=syn.gather.traces[0],
+        ml_probabilities=ens.ml_result.probabilities[0],
+        sta_lta_pick_ms=float(ens.sta_lta_result.pick_times_s[0] * 1000.0),
+        aic_pick_ms=float(ens.aic_result.pick_times_s[0] * 1000.0),
+        final_pick_ms=float(ens.pick_times_s[0] * 1000.0),
+        confidence_level=ens.confidence_levels[0],
+    )
+    assert isinstance(xai_fig, go.Figure)
+    assert len(xai_fig.data) >= 6
+
+    model = fit_refraction_model(
+        syn.gather.offsets_m,
+        ens.pick_times_s,
+        wave_type="P",
+        valid_mask=ens.valid_mask,
+        config=RefractionConfig(n_layers=2, trigger_delay_s=0.015),
+    )
+    vs30_res = compute_vs30([VsLayer(thickness_m=10.0, vs_m_s=350.0), VsLayer(None, 700.0)])
+    tx_fig = plot_tx_and_velocity_model(model, vs30_result=vs30_res)
+    assert isinstance(tx_fig, go.Figure)
+    # Right panel depth axis must point downward (max_depth > 0)
+    y2_range = list(tx_fig.layout.yaxis2.range)
+    assert y2_range[0] > y2_range[1]
+    assert y2_range[0] >= 30.0
+
+
+def test_export_gather_png_300dpi_bytes_and_file(tmp_path: Path) -> None:
+    """Headless 300 DPI Matplotlib export should produce valid PNG bytes and save to disk."""
+    syn = generate_synthetic_gather(
+        SyntheticConfig(n_traces=12, snr_db=15.0, dead_trace_indices=(), seed=812)
+    )
+    ens = pick_gather_ensemble(syn.gather)
+    out_file = tmp_path / "seismogram_300dpi.png"
+    png_bytes = export_gather_png(
+        syn.gather,
+        ensemble_result=ens,
+        display_config=SeismicDisplayConfig(view_mode="hybrid"),
+        dpi=300,
+        output_path=out_file,
+    )
+
+    # PNG magic header signature
+    assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n"
+    assert len(png_bytes) > 10_000
+    assert out_file.exists()
+    assert out_file.read_bytes() == png_bytes

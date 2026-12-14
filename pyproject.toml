@@ -39,6 +39,10 @@ api = [
     "uvicorn[standard]>=0.29.0,<1.0.0",
     "python-multipart>=0.0.9,<1.0.0",
 ]
+viz = [
+    "plotly>=5.21.0,<7.0.0",
+    "matplotlib>=3.8.0,<4.0.0",
+]
 ui = [
     "streamlit>=1.34.0,<2.0.0",
     "plotly>=5.21.0,<7.0.0",
@@ -79,8 +83,12 @@ warn_unused_ignores = true
 module = [
     "lightgbm",
     "lightgbm.*",
+    "matplotlib",
+    "matplotlib.*",
     "obspy",
     "obspy.*",
+    "plotly",
+    "plotly.*",
     "scipy",
     "scipy.*",
     "sklearn",

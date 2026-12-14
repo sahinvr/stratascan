@@ -1,0 +1,285 @@
+"""Pydantic v2 request and response contracts for the decoupled StrataScan FastAPI backend."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from stratascan.io.synthetic import WaveletType
+from stratascan.modeling.refraction import LayerCountMode, WaveType
+from stratascan.picking.ensemble import ConfidenceLevel
+from stratascan.preprocessing.filters import DetrendMode, NormalizationMode, NotchMethod
+from stratascan.standards.tbdy2018 import SiteSpecialConditions, TBDY2018Report
+
+DataSourceMode = Literal["sample", "synthetic"]
+
+
+class ErrorResponse(BaseModel):
+    """Consistent JSON error payload for 400, 422, and 500 responses."""
+
+    model_config = ConfigDict(frozen=True)
+
+    error_code: str
+    message: str
+    details: Any = None
+    request_id: str | None = None
+
+
+class HealthResponse(BaseModel):
+    """Service liveness and ML model readiness response."""
+
+    model_config = ConfigDict(frozen=True)
+
+    status: Literal["ok"]
+    version: str
+    environment: str
+    model_loaded: bool
+    model_path: str
+
+
+class FilterParams(BaseModel):
+    """Configurable preprocessing filter settings."""
+
+    model_config = ConfigDict(frozen=True)
+
+    detrend_mode: DetrendMode = "linear"
+    notch_freq_hz: float | None = Field(default=50.0, gt=0.0)
+    notch_harmonics: tuple[int, ...] = (1, 3)
+    notch_method: NotchMethod = "harmonic"
+    bandpass_low_hz: float | None = Field(default=15.0, gt=0.0)
+    bandpass_high_hz: float | None = Field(default=180.0, gt=0.0)
+    bandpass_order: int = Field(default=2, ge=1, le=8)
+    zero_phase: bool = True
+    normalization: NormalizationMode = "peak"
+    agc_window_s: float = Field(default=0.05, gt=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _validate_bandpass_bounds(self) -> FilterParams:
+        if (
+            self.bandpass_low_hz is not None
+            and self.bandpass_high_hz is not None
+            and self.bandpass_low_hz >= self.bandpass_high_hz
+        ):
+            raise ValueError("bandpass_low_hz must be strictly less than bandpass_high_hz.")
+        return self
+
+
+class SyntheticPresetParams(BaseModel):
+    """Parameters for generating an on-demand synthetic gather via API."""
+
+    model_config = ConfigDict(frozen=True)
+
+    n_traces: int = Field(default=24, ge=4, le=96)
+    near_offset_m: float = Field(default=2.0, ge=0.0)
+    receiver_spacing_m: float = Field(default=2.0, gt=0.0)
+    sampling_rate_hz: float = Field(default=2000.0, gt=100.0, le=20000.0)
+    record_length_s: float = Field(default=0.25, gt=0.05, le=2.0)
+    snr_db: float = Field(default=12.0, ge=2.0, le=30.0)
+    wavelet_type: WaveletType = "minimum_phase"
+    dominant_freq_hz: float = Field(default=60.0, gt=5.0, le=300.0)
+    add_mains_hum: bool = True
+    mains_hum_ratio: float = Field(default=0.12, ge=0.0, le=1.0)
+    apply_far_offset_attenuation: bool = True
+    seed: int = Field(default=2026)
+
+
+class PickRequest(BaseModel):
+    """Request contract for `POST /api/v1/pick` (JSON or multipart `options`)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    source: DataSourceMode = "sample"
+    synthetic: SyntheticPresetParams = Field(default_factory=SyntheticPresetParams)
+    filters: FilterParams = Field(default_factory=FilterParams)
+    manual_overrides_ms: dict[int, float] = Field(default_factory=dict)
+    include_waveforms: bool = False
+
+
+class TracePickItem(BaseModel):
+    """Per-trace picking summary returned by `/api/v1/pick`."""
+
+    model_config = ConfigDict(frozen=True)
+
+    trace_index: int = Field(ge=0)
+    offset_m: float | None
+    sta_lta_ms: float | None
+    aic_ms: float | None
+    ml_ms: float | None
+    final_pick_ms: float | None
+    confidence_score: float = Field(ge=0.0, le=1.0)
+    confidence_level: ConfidenceLevel
+    flagged_reason: str | None = None
+    local_snr_db: float | None = None
+    physics_residual_ms: float | None = None
+    is_manual_override: bool = False
+
+
+class PickResponse(BaseModel):
+    """Response payload for `POST /api/v1/pick`."""
+
+    model_config = ConfigDict(frozen=True)
+
+    source_name: str
+    file_format: str
+    n_traces: int
+    n_samples: int
+    sampling_rate_hz: float
+    offsets_m: list[float | None]
+    dead_trace_indices: list[int]
+    corrupted_trace_indices: list[int]
+    picks: list[TracePickItem]
+    warnings: list[str]
+    raw_traces: list[list[float]] | None = None
+    processed_traces: list[list[float]] | None = None
+    ml_probabilities: list[list[float]] | None = None
+
+
+class SpectrumRequest(BaseModel):
+    """Request contract for `POST /api/v1/spectrum`."""
+
+    model_config = ConfigDict(frozen=True)
+
+    source: DataSourceMode = "sample"
+    synthetic: SyntheticPresetParams = Field(default_factory=SyntheticPresetParams)
+    filters: FilterParams = Field(default_factory=FilterParams)
+    trace_index: int = Field(default=0, ge=0)
+    max_freq_hz: float = Field(default=250.0, gt=10.0, le=5000.0)
+
+
+class SpectrumResponse(BaseModel):
+    """Average FFT power spectrum + single-trace STFT spectrogram response."""
+
+    model_config = ConfigDict(frozen=True)
+
+    source_name: str
+    sampling_rate_hz: float
+    n_traces_used: int
+    frequencies_hz: list[float]
+    raw_power_db: list[float]
+    processed_power_db: list[float]
+    dominant_freq_raw_hz: float
+    dominant_freq_processed_hz: float
+    spectrogram_trace_index: int
+    spectrogram_times_ms: list[float]
+    spectrogram_frequencies_hz: list[float]
+    spectrogram_power_db: list[list[float]]
+
+
+class ModelRequest(BaseModel):
+    """Request contract for `POST /api/v1/model` (refraction model + optional Vs30)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    offsets_m: list[float] = Field(min_length=3)
+    pick_times_ms: list[float | None] = Field(min_length=3)
+    valid_mask: list[bool] | None = None
+    wave_type: WaveType = "P"
+    n_layers: LayerCountMode = "auto"
+    trigger_delay_s: float | None = Field(default=None, ge=0.0)
+    allow_empirical_vs: bool = False
+    vp_vs_ratio: float | None = Field(default=None, gt=1.415)
+    poisson_ratio: float = Field(default=0.30, ge=0.0, lt=0.495)
+
+    @model_validator(mode="after")
+    def _validate_lengths(self) -> ModelRequest:
+        if len(self.offsets_m) != len(self.pick_times_ms):
+            raise ValueError("offsets_m and pick_times_ms must have identical lengths.")
+        if self.valid_mask is not None and len(self.valid_mask) != len(self.offsets_m):
+            raise ValueError("valid_mask length must match offsets_m.")
+        return self
+
+
+class ModelLayerSchema(BaseModel):
+    """Single modeled layer in `/api/v1/model` response."""
+
+    model_config = ConfigDict(frozen=True)
+
+    layer_index: int
+    wave_type: WaveType
+    velocity_m_s: float
+    thickness_m: float | None
+    top_depth_m: float
+    bottom_depth_m: float | None
+    intercept_time_s: float
+    vp_m_s: float | None
+    vs_m_s: float | None
+    is_measured_vs: bool
+    is_empirical_estimate: bool
+
+
+class Vs30Response(BaseModel):
+    """Harmonic-mean Vs30 summary in API responses."""
+
+    model_config = ConfigDict(frozen=True)
+
+    vs30_m_s: float
+    resolved_depth_m: float
+    extrapolated: bool
+    extrapolated_thickness_m: float
+    extrapolation_method: str
+    is_measured_vs: bool
+    is_empirical_estimate: bool
+    warnings: list[str]
+
+
+class ModelResponse(BaseModel):
+    """Response payload for `POST /api/v1/model`."""
+
+    model_config = ConfigDict(frozen=True)
+
+    wave_type: WaveType
+    n_layers: int
+    resolved_depth_m: float
+    trigger_delay_s: float
+    crossover_distances_m: list[float]
+    offsets_m: list[float]
+    observed_times_ms: list[float]
+    predicted_times_ms: list[float]
+    layer_assignments: list[int]
+    rmse_ms: float
+    mae_ms: float
+    r_squared: float
+    is_measured_vs: bool
+    is_empirical_estimate: bool
+    layers: list[ModelLayerSchema]
+    vs30: Vs30Response | None
+    warnings: list[str]
+
+
+class VsLayerInput(BaseModel):
+    """Single shear-wave layer input for `/api/v1/report`."""
+
+    model_config = ConfigDict(frozen=True)
+
+    thickness_m: float | None = Field(default=None, gt=0.0)
+    vs_m_s: float = Field(gt=0.0)
+
+
+class ReportRequest(BaseModel):
+    """Request contract for `POST /api/v1/report` (TBDY 2018 JSON + Markdown report)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    site_id: str | None = None
+    vs30_m_s: float | None = Field(default=None, gt=0.0)
+    layers: list[VsLayerInput] | None = None
+    resolved_depth_m: float = Field(default=30.0, ge=0.0)
+    is_measured_vs: bool = True
+    is_empirical_estimate: bool = False
+    special_conditions: SiteSpecialConditions = Field(default_factory=SiteSpecialConditions)
+
+    @model_validator(mode="after")
+    def _validate_source(self) -> ReportRequest:
+        if self.vs30_m_s is None and not self.layers:
+            raise ValueError("Provide either `vs30_m_s` or non-empty `layers`.")
+        return self
+
+
+class ReportResponse(BaseModel):
+    """Response payload for `POST /api/v1/report`."""
+
+    model_config = ConfigDict(frozen=True)
+
+    report: TBDY2018Report
+    markdown_summary: str
