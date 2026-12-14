@@ -9,10 +9,43 @@ from __future__ import annotations
 import csv
 import html
 import io
+from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Generic, TypeVar
 
 from stratascan.ui.i18n import Language, t
+
+_K = TypeVar("_K")
+_V = TypeVar("_V")
+
+
+class BoundedLRUCache(Generic[_K, _V]):
+    """Fixed-capacity LRU cache preventing unbounded session memory growth."""
+
+    def __init__(self, max_entries: int = 8) -> None:
+        if max_entries < 1:
+            raise ValueError("max_entries must be >= 1.")
+        self.max_entries = max_entries
+        self._store: OrderedDict[_K, _V] = OrderedDict()
+
+    def get(self, key: _K) -> _V | None:
+        if key not in self._store:
+            return None
+        self._store.move_to_end(key)
+        return self._store[key]
+
+    def set(self, key: _K, value: _V) -> None:
+        if key in self._store:
+            self._store.move_to_end(key)
+        self._store[key] = value
+        while len(self._store) > self.max_entries:
+            self._store.popitem(last=False)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._store
+
+    def __len__(self) -> int:
+        return len(self._store)
 
 TBDY_BADGE_COLORS: dict[str, tuple[str, str]] = {
     "ZA": ("#15803d", "#dcfce7"),

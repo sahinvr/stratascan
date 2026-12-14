@@ -56,10 +56,9 @@ from stratascan.modeling.vs30 import (
     compute_vs30,
     compute_vs30_from_refraction_model,
 )
-from stratascan.picking.ensemble import ConfidenceLevel, EnsembleConfig, pick_gather_ensemble
-from stratascan.picking.features import preprocess_dual_phase
+from stratascan.picking.ensemble import EnsembleConfig, pick_gather_ensemble
 from stratascan.picking.ml_picker import LightGBMFirstBreakPicker
-from stratascan.preprocessing.filters import PreprocessingConfig
+from stratascan.preprocessing.filters import PreprocessingConfig, preprocess_gather
 from stratascan.standards.tbdy2018 import (
     TBDY2018Report,
     build_tbdy2018_report,
@@ -350,15 +349,8 @@ async def pick_first_breaks(request: Request) -> PickResponse:
         raise HTTPException(status_code=503, detail="LightGBM model artifact is not loaded.")
 
     gather, source_name, opts = await _parse_pick_input(request, settings)
-    prep_cfg = _to_preprocessing_config(opts.filters)
-    ens_res = await run_in_threadpool(
-        pick_gather_ensemble,
-        gather,
-        config=EnsembleConfig(prep_config=prep_cfg),
-        ml_picker=picker,
-    )
 
-    # Validate muted_traces and manual_overrides_ms indices and bounds
+    # Validate muted_traces and manual_overrides_ms indices and bounds BEFORE picking
     muted_set: set[int] = set()
     for tr_idx in opts.muted_traces:
         if tr_idx < 0 or tr_idx >= gather.n_traces:
@@ -368,6 +360,7 @@ async def pick_first_breaks(request: Request) -> PickResponse:
         muted_set.add(tr_idx)
 
     max_time_ms = gather.duration_s * 1000.0
+    manual_overrides_s: dict[int, float] = {}
     for tr_idx, ov_ms in opts.manual_overrides_ms.items():
         if tr_idx < 0 or tr_idx >= gather.n_traces:
             raise ValueError(
@@ -378,27 +371,28 @@ async def pick_first_breaks(request: Request) -> PickResponse:
                 f"Manual override time {ov_ms} ms for trace {tr_idx} "
                 f"must lie in [0, {max_time_ms:.2f}]."
             )
+        if tr_idx not in muted_set:
+            manual_overrides_s[tr_idx] = float(ov_ms) / 1000.0
+
+    prep_cfg = _to_preprocessing_config(opts.filters)
+    ens_res = await run_in_threadpool(
+        pick_gather_ensemble,
+        gather,
+        config=EnsembleConfig(prep_config=prep_cfg),
+        ml_picker=picker,
+        muted_indices=muted_set,
+        manual_overrides_s=manual_overrides_s,
+    )
 
     items: list[TracePickItem] = []
     for i in range(gather.n_traces):
         is_muted = i in muted_set
-        is_override = (i in opts.manual_overrides_ms) and not is_muted
-        if is_muted:
-            final_ms: float | None = None
-            conf_score = 0.0
-            conf_level = "low"
-            reason: str | None = "manual_muted"
-        elif is_override:
-            final_ms = float(opts.manual_overrides_ms[i])
-            conf_score = 1.0
-            conf_level = "high"
-            reason = "manual_hil_override"
-        else:
-            raw_final = float(ens_res.pick_times_s[i])
-            final_ms = (raw_final * 1000.0) if np.isfinite(raw_final) else None
-            conf_score = float(ens_res.confidence_scores[i])
-            conf_level = ens_res.confidence_levels[i]
-            reason = ens_res.flagged_reasons[i]
+        is_override = (i in manual_overrides_s) and not is_muted
+        raw_final = float(ens_res.pick_times_s[i])
+        final_ms = (raw_final * 1000.0) if np.isfinite(raw_final) else None
+        conf_score = float(ens_res.confidence_scores[i])
+        conf_level = ens_res.confidence_levels[i]
+        reason = ens_res.flagged_reasons[i]
 
         sta_t = float(ens_res.sta_lta_result.pick_times_s[i])
         aic_t = float(ens_res.aic_result.pick_times_s[i])
@@ -413,7 +407,7 @@ async def pick_first_breaks(request: Request) -> PickResponse:
                 ml_ms=(ml_t * 1000.0) if np.isfinite(ml_t) else None,
                 final_pick_ms=final_ms,
                 confidence_score=conf_score,
-                confidence_level=cast(ConfidenceLevel, conf_level),
+                confidence_level=conf_level,
                 flagged_reason=reason,
                 local_snr_db=_finite_or_none(float(ens_res.local_snr_db[i])),
                 physics_residual_ms=_finite_or_none(float(ens_res.physics_residuals_ms[i])),
@@ -426,10 +420,13 @@ async def pick_first_breaks(request: Request) -> PickResponse:
     proc_traces_out: list[list[float]] | None = None
     ml_probs_out: list[list[float]] | None = None
     if opts.include_waveforms:
-        prep_causal, prep_zp = await run_in_threadpool(preprocess_dual_phase, gather, prep_cfg)
-        prep_active = prep_zp if prep_cfg.zero_phase else prep_causal
+        proc_arr = (
+            ens_res.processed_traces
+            if ens_res.processed_traces is not None
+            else gather.traces
+        )
         raw_traces_out = np.round(gather.traces, 5).tolist()
-        proc_traces_out = np.round(prep_active.gather.traces, 5).tolist()
+        proc_traces_out = np.round(proc_arr, 5).tolist()
         ml_probs_out = np.round(ens_res.ml_result.probabilities, 4).tolist()
 
     return PickResponse(
@@ -463,8 +460,7 @@ async def compute_spectrum_endpoint(request: Request) -> SpectrumResponse:
         )
 
     prep_cfg = _to_preprocessing_config(opts.filters)
-    prep_causal, prep_zp = await run_in_threadpool(preprocess_dual_phase, gather, prep_cfg)
-    prep_active = prep_zp if prep_cfg.zero_phase else prep_causal
+    prep_active = await run_in_threadpool(preprocess_gather, gather, prep_cfg)
 
     avg_spec = await run_in_threadpool(
         compute_average_fft_spectrum,

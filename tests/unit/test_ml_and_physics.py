@@ -315,3 +315,60 @@ def test_resolve_model_path_priority_and_relative_metadata(
     meta = json.loads(DEFAULT_MODEL_PATH.with_suffix(".meta.json").read_text(encoding="utf-8"))
     assert meta["model_path"] == DEFAULT_MODEL_FILENAME
     assert "/" not in meta["model_path"] and "\\" not in meta["model_path"]
+
+
+def test_physics_filter_pinned_mask_anchors_without_shifting() -> None:
+    """Pinned human picks must remain exact and anchor nearby outlier traces."""
+    from stratascan.picking.physics_filter import filter_picks_physics
+
+    offsets = np.arange(2.0, 26.0, 2.0, dtype=np.float64)
+    truth = 0.010 + offsets / 500.0
+    picks = truth.copy()
+    # Human pins trace 5 slightly lower than its previous noisy value, and trace 4 is an outlier
+    picks[4] = 0.120  # +100 ms outlier
+    picks[5] = truth[5] - 0.004  # intentionally pinned earlier than strict monotonicity neighbor
+    pinned = np.zeros_like(picks, dtype=np.bool_)
+    pinned[5] = True
+
+    res = filter_picks_physics(offsets, picks, pinned_mask=pinned)
+    assert res.filtered_times_s[5] == pytest.approx(picks[5], abs=1e-9)
+    assert bool(res.outlier_mask[5]) is False
+    assert bool(res.repaired_mask[5]) is False
+    assert bool(res.outlier_mask[4]) is True
+    assert abs(res.filtered_times_s[4] - truth[4]) < 0.015
+
+
+def test_ensemble_pre_filter_hil_mute_and_override() -> None:
+    """Muted traces must be excluded pre-filter and manual overrides must stay pinned."""
+    syn = generate_synthetic_gather(
+        SyntheticConfig(
+            n_traces=16,
+            snr_db=12.0,
+            dead_trace_indices=(),
+            corrupted_trace_indices=(),
+            seed=712,
+        )
+    )
+    override_time = float(syn.first_breaks_s[4]) + 0.002
+    res = pick_gather_ensemble(
+        syn.gather,
+        muted_indices={2, 9},
+        manual_overrides_s={4: override_time},
+    )
+    assert res.processed_traces is not None
+    assert res.processed_traces.shape == syn.gather.traces.shape
+    assert res.muted_indices == (2, 9)
+    assert res.manual_override_indices == (4,)
+
+    # Muted traces are NaN and excluded from component pickers
+    for m_idx in (2, 9):
+        assert not np.isfinite(res.pick_times_s[m_idx])
+        assert res.flagged_reasons[m_idx] == "manual_muted"
+        assert bool(res.sta_lta_result.valid_mask[m_idx]) is False
+        assert bool(res.aic_result.valid_mask[m_idx]) is False
+        assert bool(res.ml_result.picks.valid_mask[m_idx]) is False
+
+    # Manual override stays exact with 1.0 confidence
+    assert res.pick_times_s[4] == pytest.approx(override_time, abs=1e-9)
+    assert res.confidence_scores[4] == pytest.approx(1.0)
+    assert res.flagged_reasons[4] == "manual_hil_override"

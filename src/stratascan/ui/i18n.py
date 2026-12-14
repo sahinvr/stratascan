@@ -93,6 +93,10 @@ TRANSLATIONS: dict[Language, dict[str, str]] = {
         "tbdy_gauge_title": "TBDY 2018 Table 16.1 Vs30 Boundary Proximity Scale",
         "layer_table_title": "Modeled Subsurface Velocity Layers",
         "export_title": "Download Engineering Deliverables",
+        "generate_exports": "Generate 300 DPI PNG & PDF Report",
+        "exports_lazy_hint": (
+            "Click above to render the 300 DPI Matplotlib seismogram and build the printable PDF."
+        ),
         "dl_json": "Download TBDY 2018 JSON",
         "dl_md": "Download Markdown Report",
         "dl_pdf": "Download PDF Report",
@@ -196,6 +200,10 @@ TRANSLATIONS: dict[Language, dict[str, str]] = {
         "tbdy_gauge_title": "TBDY 2018 Tablo 16.1 Vs30 Eşik Ölçeği",
         "layer_table_title": "Modellenen Yeraltı Hız Katmanları",
         "export_title": "Mühendislik Çıktılarını İndir",
+        "generate_exports": "300 DPI PNG ve PDF Raporu Oluştur",
+        "exports_lazy_hint": (
+            "300 DPI sismogram PNG ve baskıya hazır PDF oluşturmak için yukarıdaki düğmeye basın."
+        ),
         "dl_json": "TBDY 2018 JSON İndir",
         "dl_md": "Markdown Rapor İndir",
         "dl_pdf": "PDF Rapor İndir",

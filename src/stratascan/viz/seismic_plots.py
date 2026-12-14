@@ -22,7 +22,7 @@ from plotly.subplots import make_subplots
 from stratascan.io.reader import SeismicGather
 from stratascan.modeling.refraction import RefractionModel
 from stratascan.modeling.vs30 import Vs30Result
-from stratascan.picking.aic import compute_aic_curve
+from stratascan.picking.aic import AICConfig, _resolve_aic_window, compute_aic_curve
 from stratascan.picking.ensemble import EnsemblePickResult
 from stratascan.picking.sta_lta import compute_sta_lta_curve
 from stratascan.viz.spectral import AverageSpectrumResult, compute_trace_spectrogram
@@ -321,7 +321,11 @@ def plot_seismic_gather(
     return fig
 
 
-def plot_average_spectrum(spectrum: AverageSpectrumResult) -> go.Figure:
+def plot_average_spectrum(
+    spectrum: AverageSpectrumResult,
+    *,
+    notch_freq_hz: float | None = 50.0,
+) -> go.Figure:
     """Plot raw vs. preprocessed gather-averaged FFT power spectrum (dB)."""
     fig = go.Figure()
     fig.add_trace(
@@ -342,13 +346,18 @@ def plot_average_spectrum(spectrum: AverageSpectrumResult) -> go.Figure:
             line=dict(color="#2563eb", width=2.2),
         )
     )
-    fig.add_vline(
-        x=50.0,
-        line_dash="dot",
-        line_color="#dc2626",
-        annotation_text="50 Hz Hum",
-        annotation_position="top right",
-    )
+    if (
+        notch_freq_hz is not None
+        and spectrum.frequencies_hz.size > 0
+        and float(spectrum.frequencies_hz[0]) <= notch_freq_hz <= float(spectrum.frequencies_hz[-1])
+    ):
+        fig.add_vline(
+            x=notch_freq_hz,
+            line_dash="dot",
+            line_color="#dc2626",
+            annotation_text=f"{notch_freq_hz:.0f} Hz Hum",
+            annotation_position="top right",
+        )
     fig.update_layout(
         title=f"Average FFT Power Spectrum ({spectrum.n_traces_used} live traces)",
         xaxis_title="Frequency (Hz)",
@@ -384,13 +393,20 @@ def plot_single_trace_xai(
 
     spec = compute_trace_spectrogram(x, sampling_rate_hz=sampling_rate_hz, trace_index=trace_index)
     stalta = compute_sta_lta_curve(x, sampling_rate_hz=sampling_rate_hz)
-    aic = compute_aic_curve(x)
-    aic_finite = np.isfinite(aic)
-    aic_norm = np.full_like(aic, np.nan)
-    if np.any(aic_finite):
-        vals = aic[aic_finite]
-        span = max(float(np.max(vals) - np.min(vals)), 1e-9)
-        aic_norm[aic_finite] = (vals - float(np.min(vals))) / span
+
+    aic_cfg = AICConfig()
+    aic_lo, aic_hi = _resolve_aic_window(x, sampling_rate_hz=sampling_rate_hz, cfg=aic_cfg)
+    aic_margin = max(int(round(aic_cfg.min_margin_s * sampling_rate_hz)), 4)
+    aic_norm = np.full(x.size, np.nan, dtype=np.float64)
+    if aic_hi - aic_lo > 2 * aic_margin + 1:
+        aic_win = compute_aic_curve(x[aic_lo:aic_hi], min_margin_samples=aic_margin)
+        aic_finite = np.isfinite(aic_win)
+        if np.any(aic_finite):
+            vals = aic_win[aic_finite]
+            span = max(float(np.max(vals) - np.min(vals)), 1e-9)
+            norm_win = np.full_like(aic_win, np.nan)
+            norm_win[aic_finite] = (vals - float(np.min(vals))) / span
+            aic_norm[aic_lo:aic_hi] = norm_win
 
     fig = make_subplots(
         rows=4,
@@ -489,6 +505,15 @@ def plot_single_trace_xai(
         row=4,
         col=1,
     )
+    if aic_hi > aic_lo + 1 and x.size > 1:
+        fig.add_vrect(
+            x0=float(time_ms[aic_lo]),
+            x1=float(time_ms[min(aic_hi - 1, x.size - 1)]),
+            fillcolor="rgba(234, 88, 12, 0.08)",
+            line_width=0,
+            row=4,
+            col=1,
+        )
 
     # Synchronized vertical pick lines across all 4 panels
     markers: list[tuple[float | None, str, str, str]] = [

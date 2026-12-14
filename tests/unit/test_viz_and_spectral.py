@@ -288,3 +288,43 @@ def test_build_engineering_pdf_report_tr_and_en_with_embedded_figures() -> None:
     )
     assert pdf_en_p[:5] == b"%PDF-"
     assert len(pdf_en_p) > 10_000
+
+
+def test_xai_panel4_windowed_aic_and_dynamic_notch_marker() -> None:
+    """XAI Panel 4 AIC minimum must match pick_trace_aic and spectrum notch line must be dynamic."""
+    from stratascan.io.reader import read_seismic_file
+    from stratascan.picking.aic import pick_trace_aic
+
+    real_seg2 = Path(__file__).resolve().parents[2] / "data" / "sample" / "refrapy_ex2_shot1.dat"
+    gather = read_seismic_file(real_seg2)
+    prep = preprocess_gather(gather, PreprocessingConfig(zero_phase=False, notch_freq_hz=60.0))
+
+    trace = prep.gather.traces[0]
+    _, aic_s, _ = pick_trace_aic(trace, sampling_rate_hz=gather.sampling_rate_hz)
+    fig_xai = plot_single_trace_xai(
+        trace,
+        sampling_rate_hz=gather.sampling_rate_hz,
+        trace_index=0,
+        aic_pick_ms=aic_s * 1000.0,
+    )
+    aic_trace = next(tr for tr in fig_xai.data if tr.name == "AIC (norm, min=pick)")
+    aic_y = np.asarray(aic_trace.y, dtype=np.float64)
+    aic_x = np.asarray(aic_trace.x, dtype=np.float64)
+    finite_idx = np.flatnonzero(np.isfinite(aic_y))
+    assert finite_idx.size > 5
+    min_ms = float(aic_x[finite_idx[int(np.argmin(aic_y[finite_idx]))]])
+    assert min_ms == pytest.approx(aic_s * 1000.0, abs=0.3)
+
+    # Dynamic notch line checks
+    spec = compute_average_fft_spectrum(
+        gather.traces,
+        prep.gather.traces,
+        sampling_rate_hz=gather.sampling_rate_hz,
+        valid_mask=prep.qc.valid_mask,
+        max_freq_hz=250.0,
+    )
+    fig_off = plot_average_spectrum(spec, notch_freq_hz=None)
+    fig_60 = plot_average_spectrum(spec, notch_freq_hz=60.0)
+    assert len(fig_off.layout.shapes) == 0
+    assert len(fig_60.layout.shapes) == 1
+    assert any("60 Hz" in (ann.text or "") for ann in fig_60.layout.annotations)

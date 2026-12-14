@@ -73,6 +73,9 @@ class EnsemblePickResult:
     aic_result: PickResult
     ml_result: MLPickResult
     physics_result: PhysicsFilterResult
+    processed_traces: NDArray[np.float64] | None = None
+    muted_indices: tuple[int, ...] = ()
+    manual_override_indices: tuple[int, ...] = ()
 
     @property
     def n_traces(self) -> int:
@@ -208,8 +211,10 @@ def pick_gather_ensemble(
     config: EnsembleConfig | None = None,
     *,
     ml_picker: LightGBMFirstBreakPicker | None = None,
+    muted_indices: set[int] | tuple[int, ...] | None = None,
+    manual_overrides_s: dict[int, float] | None = None,
 ) -> EnsemblePickResult:
-    """Run hybrid STA/LTA + AIC + LightGBM picking with physics filtering and confidence scoring."""
+    """Run hybrid STA/LTA + AIC + LightGBM picking with real pre-filter HIL & physics filtering."""
     cfg = config if config is not None else EnsembleConfig()
     picker = ml_picker if ml_picker is not None else LightGBMFirstBreakPicker(cfg.ml_config)
 
@@ -220,27 +225,50 @@ def pick_gather_ensemble(
     n_traces = gather.n_traces
     n_samples = gather.n_samples
 
+    muted_set: set[int] = (
+        {int(i) for i in muted_indices if 0 <= int(i) < n_traces}
+        if muted_indices is not None
+        else set()
+    )
+    active_overrides: dict[int, float] = {}
+    if manual_overrides_s is not None:
+        for raw_idx, raw_t in manual_overrides_s.items():
+            idx = int(raw_idx)
+            if 0 <= idx < n_traces and idx not in muted_set and np.isfinite(raw_t):
+                active_overrides[idx] = float(raw_t)
+
+    effective_valid = qc.valid_mask.copy()
+    for m_idx in muted_set:
+        effective_valid[m_idx] = False
+
     sta_res = pick_gather_sta_lta(
-        prep_active.gather, config=cfg.sta_lta_config, valid_mask=qc.valid_mask
+        prep_active.gather, config=cfg.sta_lta_config, valid_mask=effective_valid
     )
     aic_res = pick_gather_aic(
-        prep_active.gather, config=cfg.aic_config, valid_mask=qc.valid_mask
+        prep_active.gather, config=cfg.aic_config, valid_mask=effective_valid
     )
     ml_res = picker.pick_gather(
         gather,
         prep_causal=prep_causal,
         prep_zero_phase=prep_zp,
-        valid_mask=qc.valid_mask,
+        valid_mask=effective_valid,
     )
 
-    # 1. Per-trace consensus fusion
+    # 1. Per-trace consensus fusion + pre-filter HIL anchoring
     consensus_times = np.full(n_traces, np.nan, dtype=np.float64)
     consensus_weights = np.zeros(n_traces, dtype=np.float64)
     initial_spread_ms = np.full(n_traces, np.nan, dtype=np.float64)
     disagreed_mask = np.zeros(n_traces, dtype=np.bool_)
+    pinned_mask = np.zeros(n_traces, dtype=np.bool_)
 
     for i in range(n_traces):
-        if not bool(qc.valid_mask[i]):
+        if i in active_overrides:
+            consensus_times[i] = active_overrides[i]
+            consensus_weights[i] = 2.5
+            pinned_mask[i] = True
+            effective_valid[i] = True
+            continue
+        if not bool(effective_valid[i]):
             continue
         t_c, w_c, sp_ms, disagreed = _fuse_single_trace_candidates(
             t_ml=float(ml_res.picks.pick_times_s[i]),
@@ -263,14 +291,15 @@ def pick_gather_ensemble(
             offsets_m=gather.offsets_m,
             pick_times_s=consensus_times,
             scores=consensus_weights,
-            valid_mask=qc.valid_mask,
+            valid_mask=effective_valid,
+            pinned_mask=pinned_mask,
             config=cfg.physics_config,
         )
     else:
         phys_pass1 = PhysicsFilterResult(
             filtered_times_s=consensus_times.copy(),
             reference_curve_s=consensus_times.copy(),
-            residuals_s=np.where(qc.valid_mask, 0.0, np.nan),
+            residuals_s=np.where(effective_valid, 0.0, np.nan),
             outlier_mask=np.zeros(n_traces, dtype=np.bool_),
             monotonicity_violated_mask=np.zeros(n_traces, dtype=np.bool_),
             repaired_mask=np.zeros(n_traces, dtype=np.bool_),
@@ -283,7 +312,7 @@ def pick_gather_ensemble(
 
     if has_offsets:
         for i in range(n_traces):
-            if not bool(qc.valid_mask[i]):
+            if not bool(effective_valid[i]) or bool(pinned_mask[i]):
                 continue
             t_ref = float(phys_pass1.reference_curve_s[i])
             if not np.isfinite(t_ref):
@@ -331,7 +360,8 @@ def pick_gather_ensemble(
             offsets_m=gather.offsets_m,
             pick_times_s=refined_times,
             scores=refined_weights,
-            valid_mask=qc.valid_mask,
+            valid_mask=effective_valid,
+            pinned_mask=pinned_mask,
             config=cfg.physics_config,
         )
         final_times = phys_final.filtered_times_s.copy()
@@ -352,6 +382,30 @@ def pick_gather_ensemble(
     corrupted_set = set(qc.corrupted_indices)
 
     for i in range(n_traces):
+        if i in muted_set:
+            final_times[i] = float("nan")
+            confidence_levels.append("low")
+            flagged_reasons.append("manual_muted")
+            continue
+        if i in active_overrides:
+            t_ov = active_overrides[i]
+            final_times[i] = t_ov
+            sample_idx = int(np.clip(round(t_ov * fs), 0, n_samples - 1))
+            final_samples[i] = sample_idx
+            final_valid[i] = True
+            local_snr_db[i] = estimate_local_snr_db(
+                prep_causal.gather.traces[i], t_ov, sampling_rate_hz=fs
+            )
+            res_s = (
+                float(phys_final.residuals_s[i])
+                if np.isfinite(phys_final.residuals_s[i])
+                else 0.0
+            )
+            physics_residuals_ms[i] = res_s * 1000.0
+            confidence_scores[i] = 1.0
+            confidence_levels.append("high")
+            flagged_reasons.append("manual_hil_override")
+            continue
         if i in dead_set:
             confidence_levels.append("low")
             flagged_reasons.append("dead_channel")
@@ -452,4 +506,7 @@ def pick_gather_ensemble(
         aic_result=aic_res,
         ml_result=ml_res,
         physics_result=phys_final,
+        processed_traces=prep_active.gather.traces,
+        muted_indices=tuple(sorted(muted_set)),
+        manual_override_indices=tuple(sorted(active_overrides)),
     )

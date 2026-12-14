@@ -218,6 +218,7 @@ def filter_picks_physics(
     *,
     scores: NDArray[np.float64] | None = None,
     valid_mask: NDArray[np.bool_] | None = None,
+    pinned_mask: NDArray[np.bool_] | None = None,
     config: PhysicsFilterConfig | None = None,
 ) -> PhysicsFilterResult:
     """Detect and repair spatially inconsistent or non-monotonic first-break picks.
@@ -227,6 +228,8 @@ def filter_picks_physics(
         pick_times_s: Raw first-break pick times (s); `np.nan` for unpicked traces.
         scores: Optional per-trace picker confidence weights in `[0, 1]`.
         valid_mask: Optional boolean mask of traces eligible for picking.
+        pinned_mask: Optional boolean mask of human-pinned picks that anchor the
+            reference curve without ever being flagged as outliers or modified.
         config: Optional `PhysicsFilterConfig`.
 
     Returns:
@@ -241,11 +244,6 @@ def filter_picks_physics(
     if x_arr.size != n:
         raise ValueError(f"offsets_m length ({x_arr.size}) != pick_times_s length ({n}).")
 
-    w_arr = (
-        np.clip(np.asarray(scores, dtype=np.float64), 0.05, 1.0)
-        if scores is not None
-        else np.ones(n, dtype=np.float64)
-    )
     elig = (
         np.asarray(valid_mask, dtype=np.bool_)
         if valid_mask is not None
@@ -253,6 +251,17 @@ def filter_picks_physics(
     )
 
     finite_picks = elig & np.isfinite(t_arr) & np.isfinite(x_arr)
+    pinned_arr = (
+        (np.asarray(pinned_mask, dtype=np.bool_) & finite_picks)
+        if pinned_mask is not None
+        else np.zeros(n, dtype=np.bool_)
+    )
+    raw_weights = (
+        np.clip(np.asarray(scores, dtype=np.float64), 0.05, 1.0)
+        if scores is not None
+        else np.ones(n, dtype=np.float64)
+    )
+    w_arr = np.where(pinned_arr, 2.5, raw_weights)
 
     reference_curve = np.full(n, np.nan, dtype=np.float64)
     residuals = np.full(n, np.nan, dtype=np.float64)
@@ -283,20 +292,25 @@ def filter_picks_physics(
     xv = x_arr[sort_order_valid]
     tv = t_arr[sort_order_valid]
     wv = w_arr[sort_order_valid]
+    pinned_v = pinned_arr[sort_order_valid]
 
-    # 1. Detect raw offset-time monotonicity violations
+    # 1. Detect raw offset-time monotonicity violations (ignoring human-pinned picks)
     for k in range(1, xv.size):
-        if xv[k] > xv[k - 1] and tv[k] < tv[k - 1] - cfg.monotonicity_tolerance_s:
+        if (
+            not pinned_v[k]
+            and xv[k] > xv[k - 1]
+            and tv[k] < tv[k - 1] - cfg.monotonicity_tolerance_s
+        ):
             mono_violated[sort_order_valid[k]] = True
 
     # 2. Velocity-cone consensus to isolate coherent inliers (robust against >40% gross outliers)
     support = _velocity_cone_consensus(xv, tv, wv, cfg)
     max_sup = float(np.max(support))
     sup_thresh = max(cfg.min_consensus_fraction * max_sup, 0.25)
-    inlier_local = support >= sup_thresh
+    inlier_local = (support >= sup_thresh) | pinned_v
     if int(np.sum(inlier_local)) < 3:
         top_k = np.argsort(support)[-min(3, xv.size) :]
-        inlier_local = np.zeros(xv.size, dtype=np.bool_)
+        inlier_local = pinned_v.copy()
         inlier_local[top_k] = True
 
     # 3. Initial local robust reference fit on consensus inliers
@@ -315,7 +329,7 @@ def filter_picks_physics(
     mad_sigma = 1.4826 * float(np.median(inlier_abs_res)) if inlier_abs_res.size > 0 else 0.0
     res_thresh = max(cfg.outlier_residual_s, cfg.mad_multiplier * mad_sigma)
 
-    refined_inliers = inlier_local & (np.abs(init_res) <= res_thresh)
+    refined_inliers = (inlier_local & (np.abs(init_res) <= res_thresh)) | pinned_v
     if int(np.sum(refined_inliers)) >= 3:
         ref_sorted = _fit_local_robust_reference(
             all_offsets_sorted=x_all_sorted,
@@ -336,7 +350,7 @@ def filter_picks_physics(
     mad_final = 1.4826 * float(np.median(inlier_abs_final))
     final_thresh = max(cfg.outlier_residual_s, cfg.mad_multiplier * mad_final)
 
-    is_outlier_v = (~inlier_local) | (np.abs(final_res) > final_thresh)
+    is_outlier_v = (~pinned_v) & ((~inlier_local) | (np.abs(final_res) > final_thresh))
     outlier_mask[sort_order_valid[is_outlier_v]] = True
 
     # 6. Repair outlier picks with smooth physical reference curve & enforce monotonicity
@@ -344,13 +358,17 @@ def filter_picks_physics(
     repaired_v[is_outlier_v] = reference_curve[sort_order_valid[is_outlier_v]]
 
     # Gentle weighted isotonic projection guarantees offset-time monotonicity
-    iso_weights = np.where(is_outlier_v, 0.25, wv)
+    iso_weights = np.where(pinned_v, 10.0, np.where(is_outlier_v, 0.25, wv))
     monotonic_v = _weighted_isotonic_non_decreasing(repaired_v, iso_weights)
 
     for k, orig_idx in enumerate(sort_order_valid):
-        filtered[orig_idx] = monotonic_v[k]
-        if abs(monotonic_v[k] - tv[k]) > 1e-6:
-            repaired_mask[orig_idx] = True
+        if pinned_v[k]:
+            filtered[orig_idx] = tv[k]
+            repaired_mask[orig_idx] = False
+        else:
+            filtered[orig_idx] = monotonic_v[k]
+            if abs(monotonic_v[k] - tv[k]) > 1e-6:
+                repaired_mask[orig_idx] = True
 
     return PhysicsFilterResult(
         filtered_times_s=filtered,

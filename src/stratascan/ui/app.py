@@ -28,6 +28,7 @@ from stratascan.picking.physics_filter import PhysicsFilterResult
 from stratascan.preprocessing.filters import ChannelQCReport
 from stratascan.ui.client import APIConnectionError, APIRequestError, StrataScanAPIClient
 from stratascan.ui.components import (
+    BoundedLRUCache,
     build_channel_qc_ribbon_html,
     build_command_header_html,
     build_hil_delta_html,
@@ -336,10 +337,13 @@ def _init_session_state() -> None:
         "selected_trace": 0,
         "manual_overrides_ms": {},
         "muted_traces": [],
-        "pick_cache": {},
-        "spectrum_cache": {},
-        "baseline_cache": {},
-        "pdf_cache": {},
+        "pick_cache": BoundedLRUCache[str, dict[str, Any]](max_entries=8),
+        "spectrum_cache": BoundedLRUCache[str, dict[str, Any]](max_entries=12),
+        "model_report_cache": BoundedLRUCache[
+            str, tuple[dict[str, Any] | None, dict[str, Any] | None, str | None]
+        ](max_entries=12),
+        "png_cache": BoundedLRUCache[str, bytes](max_entries=8),
+        "pdf_cache": BoundedLRUCache[str, bytes](max_entries=8),
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -585,12 +589,19 @@ def main() -> None:
     # --- Fetch (or reuse cached) baseline & active /api/v1/pick responses ---
     overrides: dict[int, float] = dict(st.session_state["manual_overrides_ms"])
     muted: list[int] = sorted(set(st.session_state["muted_traces"]))
+    has_hil_edits = bool(overrides or muted)
 
     baseline_key = json.dumps([source_signature, filters_dict], sort_keys=True)
-    active_key = json.dumps([source_signature, filters_dict, overrides, muted], sort_keys=True)
+    active_key = (
+        json.dumps([source_signature, filters_dict, overrides, muted], sort_keys=True)
+        if has_hil_edits
+        else baseline_key
+    )
+    pick_cache = cast(BoundedLRUCache[str, dict[str, Any]], st.session_state["pick_cache"])
 
     try:
-        if baseline_key not in st.session_state["pick_cache"]:
+        baseline_cached = pick_cache.get(baseline_key)
+        if baseline_cached is None:
             base_req = {
                 **base_payload,
                 "filters": filters_dict,
@@ -598,27 +609,33 @@ def main() -> None:
                 "muted_traces": [],
                 "include_waveforms": True,
             }
-            st.session_state["pick_cache"][baseline_key] = client.pick(
+            baseline_cached = client.pick(
                 base_req,
                 upload_bytes=upload_bytes,
                 upload_filename=upload_filename,
             )
-        baseline_pick: dict[str, Any] = st.session_state["pick_cache"][baseline_key]
+            pick_cache.set(baseline_key, baseline_cached)
+        baseline_pick: dict[str, Any] = baseline_cached
 
-        if active_key not in st.session_state["pick_cache"]:
-            act_req = {
-                **base_payload,
-                "filters": filters_dict,
-                "manual_overrides_ms": {str(k): v for k, v in overrides.items()},
-                "muted_traces": muted,
-                "include_waveforms": True,
-            }
-            st.session_state["pick_cache"][active_key] = client.pick(
-                act_req,
-                upload_bytes=upload_bytes,
-                upload_filename=upload_filename,
-            )
-        active_pick: dict[str, Any] = st.session_state["pick_cache"][active_key]
+        if not has_hil_edits:
+            active_pick: dict[str, Any] = baseline_pick
+        else:
+            active_cached = pick_cache.get(active_key)
+            if active_cached is None:
+                act_req = {
+                    **base_payload,
+                    "filters": filters_dict,
+                    "manual_overrides_ms": {str(k): v for k, v in overrides.items()},
+                    "muted_traces": muted,
+                    "include_waveforms": True,
+                }
+                active_cached = client.pick(
+                    act_req,
+                    upload_bytes=upload_bytes,
+                    upload_filename=upload_filename,
+                )
+                pick_cache.set(active_key, active_cached)
+            active_pick = active_cached
     except (APIConnectionError, APIRequestError) as exc:
         st.error(f"API error during picking: {exc}")
         st.stop()
@@ -676,9 +693,34 @@ def main() -> None:
     }
     site_id_val = str(st.session_state.get("site_id_input", "SITE-01"))
 
+    model_report_cache = cast(
+        BoundedLRUCache[str, tuple[dict[str, Any] | None, dict[str, Any] | None, str | None]],
+        st.session_state["model_report_cache"],
+    )
+
     def _run_model_and_report(
+        pick_cache_id: str,
         pick_data: dict[str, Any],
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None]:
+        mr_key = hashlib.sha1(
+            json.dumps(
+                [
+                    pick_cache_id,
+                    wave_type,
+                    n_layers_choice,
+                    allow_emp_vs if wave_type == "P" else False,
+                    emp_ratio if (wave_type == "P" and allow_emp_vs) else None,
+                    site_id_val,
+                    special_conds,
+                ],
+                sort_keys=True,
+                default=str,
+            ).encode("utf-8")
+        ).hexdigest()[:16]
+        cached_mr = model_report_cache.get(mr_key)
+        if cached_mr is not None:
+            return cached_mr
+
         offsets_valid: list[float] = []
         picks_ms_list: list[float | None] = []
         valid_flags: list[bool] = []
@@ -690,7 +732,13 @@ def main() -> None:
             picks_ms_list.append(float(pk) if pk is not None else None)
             valid_flags.append(ok)
         if sum(valid_flags) < 3:
-            return None, None, "At least 3 valid picks are required for refraction modeling."
+            err_res: tuple[dict[str, Any] | None, dict[str, Any] | None, str | None] = (
+                None,
+                None,
+                "At least 3 valid picks are required for refraction modeling.",
+            )
+            model_report_cache.set(mr_key, err_res)
+            return err_res
         try:
             m_resp = client.model(
                 {
@@ -728,10 +776,23 @@ def main() -> None:
                 )
             except (APIConnectionError, APIRequestError):
                 rep_resp = None
-        return m_resp, rep_resp, None
+        res_tuple = (m_resp, rep_resp, None)
+        model_report_cache.set(mr_key, res_tuple)
+        return res_tuple
 
-    baseline_model, baseline_report, _ = _run_model_and_report(baseline_pick)
-    current_model, current_report, model_error = _run_model_and_report(active_pick)
+    baseline_model, baseline_report, base_model_err = _run_model_and_report(
+        baseline_key, baseline_pick
+    )
+    if not has_hil_edits:
+        current_model, current_report, model_error = (
+            baseline_model,
+            baseline_report,
+            base_model_err,
+        )
+    else:
+        current_model, current_report, model_error = _run_model_and_report(
+            active_key, active_pick
+        )
 
     # Dynamic tab labels embedding live status badges (no extra vertical pipeline chrome)
     picked_cnt = sum(1 for p in active_pick["picks"] if p.get("final_pick_ms") is not None)
@@ -993,20 +1054,24 @@ def main() -> None:
     with tab2:
         sel_idx_t2 = int(st.session_state["selected_trace"])
         spec_key = json.dumps([source_signature, filters_dict, sel_idx_t2], sort_keys=True)
+        spectrum_cache = cast(
+            BoundedLRUCache[str, dict[str, Any]], st.session_state["spectrum_cache"]
+        )
         try:
-            if spec_key not in st.session_state["spectrum_cache"]:
+            spec_resp = spectrum_cache.get(spec_key)
+            if spec_resp is None:
                 spec_req = {
                     **base_payload,
                     "filters": filters_dict,
                     "trace_index": sel_idx_t2,
                     "max_freq_hz": 250.0,
                 }
-                st.session_state["spectrum_cache"][spec_key] = client.spectrum(
+                spec_resp = client.spectrum(
                     spec_req,
                     upload_bytes=upload_bytes,
                     upload_filename=upload_filename,
                 )
-            spec_resp = st.session_state["spectrum_cache"][spec_key]
+                spectrum_cache.set(spec_key, spec_resp)
         except (APIConnectionError, APIRequestError) as exc:
             st.error(f"Spectrum API error: {exc}")
             spec_resp = None
@@ -1024,7 +1089,10 @@ def main() -> None:
         if spec_resp is not None:
             st.markdown(f"#### {t('spectrum_title', lang)}")
             st.plotly_chart(
-                plot_average_spectrum(_adapt_spectrum_response(spec_resp)),
+                plot_average_spectrum(
+                    _adapt_spectrum_response(spec_resp),
+                    notch_freq_hz=notch_freq_val,
+                ),
                 use_container_width=True,
                 key="fft_avg_plot",
             )
@@ -1151,28 +1219,30 @@ def main() -> None:
     with tab4:
         st.markdown(f"#### {t('export_title', lang)}")
         csv_text = picks_to_csv(active_pick)
-        png_bytes = export_gather_png(
-            gather_proc,
-            ensemble_result=ens_proc,
-            display_config=disp_cfg,
-            dpi=300,
-        )
+        png_cache = cast(BoundedLRUCache[str, bytes], st.session_state["png_cache"])
+        pdf_cache = cast(BoundedLRUCache[str, bytes], st.session_state["pdf_cache"])
 
-        xai_pdf_parts = [
-            build_xai_picking_summary(
-                active_pick,
-                notch_enabled=notch_freq_val is not None,
-                lang=lang,
-            )
-        ]
-        if current_report is not None:
-            xai_pdf_parts.append(build_xai_tbdy_summary(current_report["report"], lang=lang))
-        xai_pdf_text = " ".join(xai_pdf_parts)
+        png_cache_key = hashlib.sha1(
+            json.dumps(
+                [
+                    active_key,
+                    disp_cfg.view_mode,
+                    disp_cfg.gain,
+                    disp_cfg.clip_percentile,
+                    disp_cfg.time_window_ms,
+                    disp_cfg.show_sta_lta,
+                    disp_cfg.show_aic,
+                    disp_cfg.show_hybrid,
+                ],
+                sort_keys=True,
+                default=str,
+            ).encode("utf-8")
+        ).hexdigest()[:16]
 
         pdf_cache_key = hashlib.sha1(
             json.dumps(
                 [
-                    active_key,
+                    png_cache_key,
                     site_id_val,
                     wave_type,
                     lang,
@@ -1180,37 +1250,68 @@ def main() -> None:
                     allow_emp_vs,
                     emp_ratio,
                     special_conds,
-                    disp_cfg.view_mode,
-                    disp_cfg.time_window_ms,
                 ],
                 sort_keys=True,
                 default=str,
             ).encode("utf-8")
         ).hexdigest()[:16]
 
-        pdf_bytes: bytes | None = None
-        try:
-            if pdf_cache_key not in st.session_state["pdf_cache"]:
-                pdf_payload: dict[str, Any] = {
-                    "site_id": site_id_val,
-                    "source_name": str(active_pick["source_name"]),
-                    "wave_type": wave_type,
-                    "lang": lang,
-                    "n_traces": n_traces,
-                    "n_picked": picked_cnt,
-                    "dead_channels": list(active_pick.get("dead_trace_indices", [])),
-                    "muted_channels": muted,
-                    "manual_overrides_count": len(overrides),
-                    "xai_summary": xai_pdf_text,
-                    "model": current_model,
-                    "tbdy_report": current_report["report"] if current_report is not None else None,
-                    "special_conditions": special_conds,
-                    "seismogram_png_b64": base64.b64encode(png_bytes).decode("ascii"),
-                }
-                st.session_state["pdf_cache"][pdf_cache_key] = client.report_pdf(pdf_payload)
-            pdf_bytes = cast(bytes, st.session_state["pdf_cache"][pdf_cache_key])
-        except (APIConnectionError, APIRequestError):
-            pdf_bytes = None
+        png_bytes = png_cache.get(png_cache_key)
+        pdf_bytes = pdf_cache.get(pdf_cache_key)
+
+        if st.button(
+            t("generate_exports", lang),
+            type="primary",
+            key="btn_generate_exports",
+        ):
+            if png_bytes is None:
+                png_bytes = export_gather_png(
+                    gather_proc,
+                    ensemble_result=ens_proc,
+                    display_config=disp_cfg,
+                    dpi=300,
+                )
+                png_cache.set(png_cache_key, png_bytes)
+
+            if pdf_bytes is None:
+                xai_pdf_parts = [
+                    build_xai_picking_summary(
+                        active_pick,
+                        notch_enabled=notch_freq_val is not None,
+                        lang=lang,
+                    )
+                ]
+                if current_report is not None:
+                    xai_pdf_parts.append(
+                        build_xai_tbdy_summary(current_report["report"], lang=lang)
+                    )
+                xai_pdf_text = " ".join(xai_pdf_parts)
+                try:
+                    pdf_payload: dict[str, Any] = {
+                        "site_id": site_id_val,
+                        "source_name": str(active_pick["source_name"]),
+                        "wave_type": wave_type,
+                        "lang": lang,
+                        "n_traces": n_traces,
+                        "n_picked": picked_cnt,
+                        "dead_channels": list(active_pick.get("dead_trace_indices", [])),
+                        "muted_channels": muted,
+                        "manual_overrides_count": len(overrides),
+                        "xai_summary": xai_pdf_text,
+                        "model": current_model,
+                        "tbdy_report": (
+                            current_report["report"] if current_report is not None else None
+                        ),
+                        "special_conditions": special_conds,
+                        "seismogram_png_b64": base64.b64encode(png_bytes).decode("ascii"),
+                    }
+                    pdf_bytes = client.report_pdf(pdf_payload)
+                    pdf_cache.set(pdf_cache_key, pdf_bytes)
+                except (APIConnectionError, APIRequestError):
+                    pdf_bytes = None
+
+        if png_bytes is None:
+            st.info(t("exports_lazy_hint", lang))
 
         dl1, dl2, dl3, dl4, dl5 = st.columns(5)
         if pdf_bytes is not None:
@@ -1246,13 +1347,16 @@ def main() -> None:
             dl2.button(t("dl_json", lang), disabled=True, use_container_width=True)
             dl3.button(t("dl_md", lang), disabled=True, use_container_width=True)
 
-        dl4.download_button(
-            t("dl_png", lang),
-            data=png_bytes,
-            file_name=f"stratascan_seismogram_300dpi_{active_pick['source_name']}.png",
-            mime="image/png",
-            use_container_width=True,
-        )
+        if png_bytes is not None:
+            dl4.download_button(
+                t("dl_png", lang),
+                data=png_bytes,
+                file_name=f"stratascan_seismogram_300dpi_{active_pick['source_name']}.png",
+                mime="image/png",
+                use_container_width=True,
+            )
+        else:
+            dl4.button(t("dl_png", lang), disabled=True, use_container_width=True)
         dl5.download_button(
             t("dl_csv", lang),
             data=csv_text.encode("utf-8"),

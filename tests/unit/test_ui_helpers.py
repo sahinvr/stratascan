@@ -255,3 +255,21 @@ def test_api_client_mock_transport_success_and_error_handling() -> None:
 
     with pytest.raises(APIConnectionError, match="Cannot reach StrataScan API"):
         client.report({"vs30_m_s": 400.0})
+
+
+def test_bounded_lru_cache_eviction_and_recency() -> None:
+    """BoundedLRUCache must evict least-recently-used entries cleanly at capacity."""
+    from stratascan.ui.components import BoundedLRUCache
+
+    cache: BoundedLRUCache[str, int] = BoundedLRUCache(max_entries=2)
+    cache.set("a", 1)
+    cache.set("b", 2)
+    # Touch 'a' so 'b' becomes least-recently-used
+    assert cache.get("a") == 1
+    cache.set("c", 3)
+
+    assert len(cache) == 2
+    assert "a" in cache
+    assert "b" not in cache
+    assert "c" in cache
+    assert cache.get("c") == 3
