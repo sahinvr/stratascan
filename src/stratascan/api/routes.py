@@ -417,11 +417,16 @@ async def pick_first_breaks(request: Request) -> PickResponse:
     `multipart/form-data` (`file` SEG-2/SEG-Y upload + optional `options` JSON field).
     """
     settings = cast(Settings, request.app.state.settings)
-    picker = cast(LightGBMFirstBreakPicker | None, request.app.state.ml_picker)
+    gather, source_name, opts = await _parse_pick_input(request, settings)
+
+    ml_pickers = cast(
+        dict[str, LightGBMFirstBreakPicker],
+        getattr(request.app.state, "ml_pickers", {}) or {},
+    )
+    default_picker = cast(LightGBMFirstBreakPicker | None, request.app.state.ml_picker)
+    picker = ml_pickers.get(opts.wave_type) or default_picker
     if picker is None:
         raise HTTPException(status_code=503, detail="LightGBM model artifact is not loaded.")
-
-    gather, source_name, opts = await _parse_pick_input(request, settings)
 
     # Validate muted_traces and manual_overrides_ms indices and bounds BEFORE picking
     muted_set: set[int] = set()

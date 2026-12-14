@@ -295,6 +295,8 @@ def test_resolve_model_path_priority_and_relative_metadata(
     """Model path resolver must honor explicit -> models_dir -> cwd/repo -> package asset."""
     import json
 
+    from stratascan.picking import ml_picker
+
     explicit = tmp_path / "custom.txt"
     explicit.write_text("dummy", encoding="utf-8")
     assert resolve_model_path(explicit_path=explicit) == explicit
@@ -305,16 +307,30 @@ def test_resolve_model_path_priority_and_relative_metadata(
     dir_model.write_text("dummy2", encoding="utf-8")
     assert resolve_model_path(models_dir=models_dir) == dir_model
 
-    # Default call outside repo CWD still finds bundled repo/package model
+    # Default call outside repo CWD still finds bundled repo models for both P and SH
     monkeypatch.chdir(tmp_path)
-    resolved = resolve_model_path()
-    assert resolved.is_file()
-    assert resolved.name == DEFAULT_MODEL_FILENAME
+    resolved_p = resolve_model_path(wave_type="P")
+    resolved_sh = resolve_model_path(wave_type="SH")
+    assert resolved_p.is_file() and resolved_p.name == "first_break_lgbm_p.txt"
+    assert resolved_sh.is_file() and resolved_sh.name == "first_break_lgbm_sh.txt"
 
-    # Shipped metadata JSON must not leak absolute host paths
-    meta = json.loads(DEFAULT_MODEL_PATH.with_suffix(".meta.json").read_text(encoding="utf-8"))
-    assert meta["model_path"] == DEFAULT_MODEL_FILENAME
-    assert "/" not in meta["model_path"] and "\\" not in meta["model_path"]
+    # When repo models dir is absent, importlib.resources wheel-asset fallback must trigger
+    wheel_asset_dir = tmp_path / "wheel_assets"
+    wheel_asset_dir.mkdir()
+    wheel_p = wheel_asset_dir / "first_break_lgbm_p.txt"
+    wheel_p.write_text("wheel_asset_model", encoding="utf-8")
+    monkeypatch.setattr(ml_picker, "_MODELS_DIR", tmp_path / "missing_repo_models")
+    monkeypatch.setattr(ml_picker.resources, "files", lambda _pkg: wheel_asset_dir)
+    assert resolve_model_path(wave_type="P") == wheel_p
+
+    # Shipped metadata JSONs must not leak absolute host paths
+    for fname in ("first_break_lgbm_p.txt", "first_break_lgbm_sh.txt"):
+        meta_path = (
+            Path(__file__).resolve().parents[2] / "models" / fname
+        ).with_suffix(".meta.json")
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        assert meta["model_path"] == fname
+        assert "/" not in meta["model_path"] and "\\" not in meta["model_path"]
 
 
 def test_physics_filter_pinned_mask_anchors_without_shifting() -> None:
@@ -482,3 +498,44 @@ def test_sh_inverted_polarity_ze_end_to_end() -> None:
     cls = classify_tbdy2018(vs30.vs30_m_s)
     assert vs30.vs30_m_s < 180.0
     assert cls.soil_class.value == "ZE"
+
+
+def test_physics_filter_min_slowness_prevents_flat_plateau() -> None:
+    """Minimum-slowness isotonic regression must maintain positive slowness slope >= 1/V_max."""
+    from stratascan.picking.physics_filter import PhysicsFilterConfig, filter_picks_physics
+
+    offsets = np.arange(5.0, 50.0, 5.0, dtype=np.float64)
+    # Inverted noisy dip in the middle that naive PAVA would flatten to constant dt=0
+    picks = np.array([0.050, 0.052, 0.055, 0.053, 0.051, 0.050, 0.054, 0.058, 0.060])
+    cfg = PhysicsFilterConfig(min_velocity_m_s=150.0, max_velocity_m_s=4000.0)
+    res = filter_picks_physics(offsets, picks, config=cfg)
+
+    diffs = np.diff(res.filtered_times_s)
+    dx = np.diff(offsets)
+    min_expected_dt = dx / cfg.max_velocity_m_s - 1e-9
+    assert np.all(diffs >= min_expected_dt), f"Flat zero-slowness plateau detected: {diffs}"
+
+
+def test_synthetic_coda_preserves_pre_arrival_and_elevates_coda() -> None:
+    """Synthetic scattered coda must never contaminate pre-arrival window while elevating coda."""
+    base_kwargs = {
+        "n_traces": 8,
+        "snr_db": 20.0,
+        "add_mains_hum": False,
+        "dead_trace_probability": 0.0,
+        "corrupted_trace_probability": 0.0,
+        "seed": 314,
+    }
+    no_coda = generate_synthetic_gather(SyntheticConfig(**base_kwargs, add_coda=False))
+    with_coda = generate_synthetic_gather(
+        SyntheticConfig(**base_kwargs, add_coda=True, coda_amp_ratio=0.25)
+    )
+    for i in range(8):
+        fb_idx = int(no_coda.first_break_samples[i])
+        np.testing.assert_allclose(
+            with_coda.gather.traces[i, :fb_idx],
+            no_coda.gather.traces[i, :fb_idx],
+            atol=1e-12,
+        )
+    post_diff = np.mean(np.abs(with_coda.gather.traces - no_coda.gather.traces))
+    assert post_diff > 1e-4

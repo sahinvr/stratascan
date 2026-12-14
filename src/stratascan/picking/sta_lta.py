@@ -28,6 +28,7 @@ class STALTAConfig:
     lta_window_s: float = 0.040
     min_lta_s: float = 0.0025
     trigger_threshold: float = 4.5
+    min_trigger_duration_s: float = 0.002
     cf_mode: CharacteristicFunctionMode = "energy"
     allen_weight: float = 3.0
     pick_mode: PickSelectionMode = "first_peak"
@@ -43,6 +44,8 @@ class STALTAConfig:
             raise ValueError("min_lta_s must be strictly positive.")
         if self.trigger_threshold <= 1.0:
             raise ValueError("trigger_threshold must be > 1.0.")
+        if self.min_trigger_duration_s < 0.0:
+            raise ValueError("min_trigger_duration_s must be >= 0.0.")
         if self.water_level_ratio < 0.0:
             raise ValueError("water_level_ratio must be >= 0.0.")
         if self.search_window_s is not None:
@@ -181,9 +184,16 @@ def pick_trace_sta_lta(
     n_sta = max(int(round(cfg.sta_window_s * sampling_rate_hz)), 2)
 
     if cfg.pick_mode == "first_peak":
-        max_seg = float(np.max(segment))
-        eff_thresh = max(cfg.trigger_threshold, 0.20 * max_seg)
-        above = np.flatnonzero(segment >= eff_thresh)
+        if cfg.min_trigger_duration_s > 0.0:
+            k_run = max(2, int(round(cfg.min_trigger_duration_s * sampling_rate_hz)))
+        else:
+            k_run = 1
+        if k_run > 1 and segment.size >= k_run:
+            above_mask = (segment >= cfg.trigger_threshold).astype(np.int64)
+            run_sums = np.convolve(above_mask, np.ones(k_run, dtype=np.int64), mode="valid")
+            above = np.flatnonzero(run_sums >= k_run)
+        else:
+            above = np.flatnonzero(segment >= cfg.trigger_threshold)
         if above.size > 0:
             first_cross = int(above[0])
             peak_end = min(segment.size, first_cross + n_sta + 1)

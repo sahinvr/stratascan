@@ -6,7 +6,7 @@ and explicit human-in-the-loop `flagged_reason` diagnostics.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
 import numpy as np
@@ -228,7 +228,17 @@ def pick_gather_ensemble(
         if cfg.physics_config is not None
         else PhysicsFilterConfig.for_wave_type(cfg.wave_type)
     )
-    picker = ml_picker if ml_picker is not None else LightGBMFirstBreakPicker(cfg.ml_config)
+    from stratascan.picking.ml_picker import LightGBMFirstBreakPicker
+
+    if ml_picker is not None:
+        picker = ml_picker
+    else:
+        ml_cfg = (
+            replace(cfg.ml_config, wave_type=cfg.wave_type)
+            if cfg.ml_config.model_path is None and cfg.ml_config.wave_type != cfg.wave_type
+            else cfg.ml_config
+        )
+        picker = LightGBMFirstBreakPicker(ml_cfg)
 
     prep_causal, prep_zp = preprocess_dual_phase(gather, cfg.prep_config)
     prep_active = prep_zp if cfg.prep_config.zero_phase else prep_causal

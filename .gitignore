@@ -74,8 +74,10 @@ data/raw/*
 # Trained ML model binaries & checkpoints (allow lightweight shipped LightGBM artifact <5 MB)
 models/*
 !models/.gitkeep
-!models/first_break_lgbm.txt
-!models/first_break_lgbm.meta.json
+!models/first_break_lgbm_p.txt
+!models/first_break_lgbm_p.meta.json
+!models/first_break_lgbm_sh.txt
+!models/first_break_lgbm_sh.meta.json
 *.pkl
 *.joblib
 *.onnx

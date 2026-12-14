@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
@@ -57,13 +58,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     application.add_middleware(GZipMiddleware, minimum_size=1024)
 
-    # Preload lightweight LightGBM picker artifact via multi-tier path resolver
-    resolved_model = resolve_model_path(models_dir=cfg.models_dir)
-    picker: LightGBMFirstBreakPicker | None = None
-    if resolved_model.is_file():
-        picker = LightGBMFirstBreakPicker(MLPickerConfig(model_path=resolved_model))
-    application.state.ml_picker = picker
-    application.state.model_name = resolved_model.name if picker is not None else None
+    # Preload lightweight P & SH LightGBM picker artifacts via multi-tier path resolver
+    ml_pickers: dict[str, LightGBMFirstBreakPicker] = {}
+    p_model_name: str | None = None
+    wave_types: tuple[Literal["P", "SH"], ...] = ("P", "SH")
+    for wt in wave_types:
+        resolved_model = resolve_model_path(models_dir=cfg.models_dir, wave_type=wt)
+        if resolved_model.is_file():
+            ml_pickers[wt] = LightGBMFirstBreakPicker(
+                MLPickerConfig(model_path=resolved_model, wave_type=wt)
+            )
+            if wt == "P":
+                p_model_name = resolved_model.name
+    application.state.ml_pickers = ml_pickers
+    application.state.ml_picker = ml_pickers.get("P")
+    application.state.model_name = p_model_name
 
     @application.middleware("http")
     async def request_logging_middleware(

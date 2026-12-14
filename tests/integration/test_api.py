@@ -38,7 +38,7 @@ def test_health_endpoint(client: TestClient) -> None:
     body = resp.json()
     assert body["status"] == "ok"
     assert body["model_loaded"] is True
-    assert body["model_name"] == "first_break_lgbm.txt"
+    assert body["model_name"] == "first_break_lgbm_p.txt"
     assert "model_path" not in body
     assert body["environment"] == "test"
 

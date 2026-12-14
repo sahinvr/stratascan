@@ -97,6 +97,11 @@ class SyntheticConfig:
     ground_roll_freq_hz: float = 22.0
     ground_roll_amp_ratio: float = 8.0
 
+    # Scattered seismic coda strictly after the initial half-cycle
+    add_coda: bool = False
+    coda_amp_ratio: float = 0.20
+    coda_decay_s: float = 0.060
+
     seed: int = 42
 
     def __post_init__(self) -> None:
@@ -122,6 +127,8 @@ class SyntheticConfig:
             raise ValueError("trigger_delay_s must be >= 0.")
         if self.polarity not in (1, -1):
             raise ValueError("polarity must be 1 or -1.")
+        if self.coda_amp_ratio < 0.0 or self.coda_decay_s <= 0.0:
+            raise ValueError("coda_amp_ratio must be >= 0 and coda_decay_s must be > 0.")
 
 
 @dataclass(frozen=True)
@@ -427,9 +434,46 @@ def generate_synthetic_gather(config: SyntheticConfig | None = None) -> Syntheti
 
     degraded_traces = clean_traces + ambient_noise
 
+    # Optional exponentially decaying post-arrival seismic coda (leaves onset sample untouched)
+    time_axis = np.arange(n_samples, dtype=np.float64) * dt_s
+    coda_traces = np.zeros_like(clean_traces)
+    if cfg.add_coda and cfg.coda_amp_ratio > 0.0:
+        coda_onset_delay = 0.5 / max(cfg.dominant_freq_hz, 5.0)
+        lo_hz = max(4.0, 0.35 * cfg.dominant_freq_hz)
+        hi_hz = min(0.45 * cfg.sampling_rate_hz, 1.8 * cfg.dominant_freq_hz)
+        sos_coda = (
+            signal.butter(
+                3,
+                [lo_hz, hi_hz],
+                btype="bandpass",
+                fs=cfg.sampling_rate_hz,
+                output="sos",
+            )
+            if hi_hz > lo_hz + 1.0
+            else None
+        )
+        for i in range(cfg.n_traces):
+            fb_peak = float(np.max(np.abs(clean_traces[i])))
+            if fb_peak <= 0.0:
+                continue
+            t_start = float(first_breaks_s[i]) + coda_onset_delay
+            active = time_axis >= t_start
+            if not np.any(active):
+                continue
+            dt_coda = np.maximum(time_axis - t_start, 0.0)
+            ramp = np.clip(dt_coda / 0.004, 0.0, 1.0)
+            coda_env = np.where(active, ramp * np.exp(-dt_coda / cfg.coda_decay_s), 0.0)
+            raw_coda = rng.normal(0.0, 1.0, size=n_samples)
+            if sos_coda is not None:
+                raw_coda = signal.sosfilt(sos_coda, raw_coda)
+            raw_peak = float(np.max(np.abs(raw_coda)))
+            if raw_peak > 0.0:
+                raw_coda = raw_coda / raw_peak
+            coda_traces[i] = raw_coda * coda_env * (cfg.coda_amp_ratio * fb_peak)
+            degraded_traces[i] += coda_traces[i]
+
     # Optional dispersive lower-frequency Rayleigh surface wave (ground roll)
     # arriving strictly after the first break with much higher amplitude on far offsets.
-    time_axis = np.arange(n_samples, dtype=np.float64) * dt_s
     if cfg.add_ground_roll and cfg.ground_roll_amp_ratio > 0.0:
         for i in range(cfg.n_traces):
             t_gr = max(
@@ -506,7 +550,7 @@ def generate_synthetic_gather(config: SyntheticConfig | None = None) -> Syntheti
     for i in range(cfg.n_traces):
         if i in dead_set or i in corrupted_set:
             continue
-        noise_component = degraded_traces[i] - clean_traces[i]
+        noise_component = degraded_traces[i] - clean_traces[i] - coda_traces[i]
         noise_rms = float(np.sqrt(np.mean(noise_component * noise_component)))
         if noise_rms > 0.0 and signal_rms_per_trace[i] > 0.0:
             realized_snr_db[i] = 20.0 * float(np.log10(signal_rms_per_trace[i] / noise_rms))

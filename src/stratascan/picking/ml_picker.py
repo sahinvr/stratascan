@@ -25,6 +25,7 @@ from stratascan.io.synthetic import (
     generate_synthetic_gather,
 )
 from stratascan.logging import get_logger
+from stratascan.modeling.refraction import WaveType
 from stratascan.picking.base import PickResult
 from stratascan.picking.features import (
     FEATURE_NAMES,
@@ -51,51 +52,66 @@ def _import_lightgbm() -> Any:
         ) from exc
     return lgb_mod
 
-DEFAULT_MODEL_FILENAME = "first_break_lgbm.txt"
-DEFAULT_MODEL_PATH = (
-    Path(__file__).resolve().parents[3] / "models" / DEFAULT_MODEL_FILENAME
-)
+DEFAULT_MODEL_FILENAME_P = "first_break_lgbm_p.txt"
+DEFAULT_MODEL_FILENAME_SH = "first_break_lgbm_sh.txt"
+DEFAULT_MODEL_FILENAME = DEFAULT_MODEL_FILENAME_P
+_MODELS_DIR = Path(__file__).resolve().parents[3] / "models"
+DEFAULT_MODEL_PATH = _MODELS_DIR / DEFAULT_MODEL_FILENAME_P
 MAX_MODEL_SIZE_BYTES = 5 * 1024 * 1024
+
+
+def model_filename_for_wave_type(wave_type: WaveType = "P") -> str:
+    """Return the native LightGBM model filename for `'P'` or `'SH'` picking."""
+    if wave_type == "SH":
+        return DEFAULT_MODEL_FILENAME_SH
+    if wave_type == "P":
+        return DEFAULT_MODEL_FILENAME_P
+    raise ValueError(f"Unsupported wave_type '{wave_type}'. Expected 'P' or 'SH'.")
 
 
 def resolve_model_path(
     explicit_path: Path | None = None,
     models_dir: Path | None = None,
+    *,
+    wave_type: WaveType = "P",
 ) -> Path:
     """Resolve LightGBM model path across explicit, configured, repo, and wheel-asset locations.
 
     Priority order:
     1. `explicit_path` (when provided)
-    2. `models_dir / "first_break_lgbm.txt"` (when `models_dir` is given and file exists)
-    3. `Path.cwd() / "models" / "first_break_lgbm.txt"` and repo `DEFAULT_MODEL_PATH`
+    2. `models_dir / <filename>` (when `models_dir` is given and file exists)
+    3. `Path.cwd() / "models" / <filename>` and repo `models / <filename>`
     4. Wheel-bundled `stratascan.assets` resource (`importlib.resources`)
-    5. Fallback path (`models_dir / filename` if given, else `DEFAULT_MODEL_PATH`)
+    5. Fallback path (`models_dir / <filename>` if given, else repo `models / <filename>`)
     """
+    filename = model_filename_for_wave_type(wave_type)
+    repo_default = _MODELS_DIR / filename
+
     if explicit_path is not None:
         return Path(explicit_path)
 
     if models_dir is not None:
-        candidate = Path(models_dir) / DEFAULT_MODEL_FILENAME
+        candidate = Path(models_dir) / filename
         if candidate.is_file():
             return candidate
 
     for candidate in (
-        Path.cwd() / "models" / DEFAULT_MODEL_FILENAME,
-        DEFAULT_MODEL_PATH,
+        Path.cwd() / "models" / filename,
+        repo_default,
     ):
         if candidate.is_file():
             return candidate
 
     try:
-        asset = resources.files("stratascan.assets").joinpath(DEFAULT_MODEL_FILENAME)
+        asset = resources.files("stratascan.assets").joinpath(filename)
         if asset.is_file():
             return Path(str(asset))
     except (ModuleNotFoundError, FileNotFoundError, TypeError):
         pass
 
     if models_dir is not None:
-        return Path(models_dir) / DEFAULT_MODEL_FILENAME
-    return DEFAULT_MODEL_PATH
+        return Path(models_dir) / filename
+    return repo_default
 
 # Reserved benchmark seed range to guard against accidental train/test leakage
 RESERVED_BENCHMARK_SEEDS: frozenset[int] = frozenset({42, 43, 44})
@@ -106,6 +122,7 @@ class MLPickerConfig:
     """Inference configuration for the LightGBM first-break picker."""
 
     model_path: Path | None = None
+    wave_type: WaveType = "P"
     smooth_sigma_samples: float = 1.0
     min_pick_time_s: float = 0.0025
     onset_prob_threshold: float = 0.40
@@ -125,21 +142,31 @@ class MLPickResult:
 class TrainingConfig:
     """Leakage-free training configuration for LightGBM first-break picker."""
 
+    wave_type: WaveType = "P"
     train_seed: int = 100
     val_seed: int = 200
-    n_train_gathers: int = 120
-    n_val_gathers: int = 30
+    n_train_gathers: int = 90
+    n_val_gathers: int = 24
     n_traces_per_gather: int = 24
     snr_range_db: tuple[float, float] = (1.5, 25.0)
-    num_boost_round: int = 600
+    num_boost_round: int = 260
     learning_rate: float = 0.05
     num_leaves: int = 31
     max_depth: int = 6
     min_data_in_leaf: int = 40
-    early_stopping_rounds: int = 35
-    output_model_path: Path = DEFAULT_MODEL_PATH
+    early_stopping_rounds: int = 25
+    output_model_path: Path | None = None
+
+    @property
+    def resolved_output_path(self) -> Path:
+        """Destination `.txt` model path respecting `wave_type` when `output_model_path` is None."""
+        if self.output_model_path is not None:
+            return Path(self.output_model_path)
+        return _MODELS_DIR / model_filename_for_wave_type(self.wave_type)
 
     def __post_init__(self) -> None:
+        if self.wave_type not in ("P", "SH"):
+            raise ValueError(f"Unsupported wave_type '{self.wave_type}'. Expected 'P' or 'SH'.")
         if self.train_seed == self.val_seed:
             raise ValueError("train_seed and val_seed must be strictly different.")
         if self.train_seed in RESERVED_BENCHMARK_SEEDS or self.val_seed in RESERVED_BENCHMARK_SEEDS:
@@ -299,6 +326,7 @@ def _generate_split_dataset(
     n_traces: int,
     snr_range_db: tuple[float, float],
     prep_base_cfg: PreprocessingConfig,
+    wave_type: WaveType = "P",
 ) -> tuple[
     NDArray[np.float32],
     NDArray[np.float32],
@@ -306,7 +334,7 @@ def _generate_split_dataset(
     list[tuple[NDArray[np.float32], float, float]],
 ]:
     """Generate a leakage-free split of training samples and full-trace validation records."""
-    rng = np.random.default_rng(split_seed * 1000)
+    rng = np.random.default_rng(split_seed * 1000 + (7 if wave_type == "SH" else 0))
     wavelets: tuple[WaveletType, ...] = ("ricker", "minimum_phase")
     snr_targets = np.linspace(snr_range_db[0], snr_range_db[1], num=n_gathers)
 
@@ -315,10 +343,9 @@ def _generate_split_dataset(
     w_chunks: list[NDArray[np.float32]] = []
     full_traces: list[tuple[NDArray[np.float32], float, float]] = []
 
+    is_sh = wave_type == "SH"
     for g_idx in range(n_gathers):
         wavelet = wavelets[g_idx % len(wavelets)]
-        # Mix ~60% P-wave (including ground-roll) and ~40% SH-wave (slow soft-soil + polarity flips)
-        is_sh = (g_idx % 5) in (2, 4)
         n_layers = (g_idx % 3) + 1
 
         if is_sh:
@@ -379,6 +406,8 @@ def _generate_split_dataset(
 
         hum_ratio = float(rng.uniform(0.0, 0.25))
         use_attenuation = bool(g_idx % 5 != 0)
+        use_coda = bool(g_idx % 2 == 0)
+        coda_ratio = float(rng.uniform(0.10, 0.30)) if use_coda else 0.0
 
         syn = generate_synthetic_gather(
             SyntheticConfig(
@@ -403,6 +432,8 @@ def _generate_split_dataset(
                 ground_roll_velocity_m_s=gr_vel,
                 ground_roll_freq_hz=gr_freq,
                 ground_roll_amp_ratio=gr_ratio,
+                add_coda=use_coda,
+                coda_amp_ratio=coda_ratio,
                 # Strictly disjoint per-gather seed space: split_seed * 1000 + g_idx + 1
                 seed=int(split_seed * 1000 + g_idx + 1),
             )
@@ -465,6 +496,7 @@ def train_lightgbm_picker(config: TrainingConfig | None = None) -> TrainingSumma
         n_traces=cfg.n_traces_per_gather,
         snr_range_db=cfg.snr_range_db,
         prep_base_cfg=prep_base_cfg,
+        wave_type=cfg.wave_type,
     )
     x_val, y_val, w_val, val_traces = _generate_split_dataset(
         split_seed=cfg.val_seed,
@@ -472,6 +504,7 @@ def train_lightgbm_picker(config: TrainingConfig | None = None) -> TrainingSumma
         n_traces=cfg.n_traces_per_gather,
         snr_range_db=cfg.snr_range_db,
         prep_base_cfg=prep_base_cfg,
+        wave_type=cfg.wave_type,
     )
 
     dtrain = lgb.Dataset(
@@ -532,7 +565,7 @@ def train_lightgbm_picker(config: TrainingConfig | None = None) -> TrainingSumma
     val_rmse_ms = float(np.sqrt(np.mean(abs_err * abs_err)))
     val_within_2ms_pct = float(100.0 * np.mean(abs_err <= 2.0))
 
-    model_path = Path(cfg.output_model_path)
+    model_path = cfg.resolved_output_path
     model_path.parent.mkdir(parents=True, exist_ok=True)
     booster.save_model(str(model_path), num_iteration=booster.best_iteration)
 
@@ -561,6 +594,7 @@ def train_lightgbm_picker(config: TrainingConfig | None = None) -> TrainingSumma
 
     logger.info(
         "training_lgbm_picker_complete",
+        wave_type=cfg.wave_type,
         model_size_kb=round(model_size_bytes / 1024.0, 1),
         best_iteration=summary.best_iteration,
         val_mae_ms=round(val_mae_ms, 2),
@@ -569,13 +603,24 @@ def train_lightgbm_picker(config: TrainingConfig | None = None) -> TrainingSumma
     return summary
 
 
+def train_all_lightgbm_pickers() -> tuple[TrainingSummary, TrainingSummary]:
+    """Train both dedicated compact LightGBM pickers (`wave_type='P'` and `'SH'`)."""
+    return (
+        train_lightgbm_picker(TrainingConfig(wave_type="P")),
+        train_lightgbm_picker(TrainingConfig(wave_type="SH")),
+    )
+
+
 class LightGBMFirstBreakPicker:
     """Loaded LightGBM first-break picker supporting dual-phase gather inference."""
 
     def __init__(self, config: MLPickerConfig | None = None) -> None:
         lgb_mod = _import_lightgbm()
         self.config = config if config is not None else MLPickerConfig()
-        model_path = resolve_model_path(explicit_path=self.config.model_path)
+        model_path = resolve_model_path(
+            explicit_path=self.config.model_path,
+            wave_type=self.config.wave_type,
+        )
         self.model_path = model_path
         if not model_path.exists():
             raise FileNotFoundError(

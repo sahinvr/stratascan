@@ -124,8 +124,7 @@ def _resolve_aic_window(
         water_level_ratio=0.25,
     )
     ratio = compute_sta_lta_curve(trace, sampling_rate_hz=sampling_rate_hz, config=sta_cfg)
-    eff_onset_thresh = max(cfg.onset_trigger_threshold, 0.20 * float(np.max(ratio)))
-    above = np.flatnonzero(ratio >= eff_onset_thresh)
+    above = np.flatnonzero(ratio >= cfg.onset_trigger_threshold)
 
     if above.size > 0:
         first_cross = int(above[0])

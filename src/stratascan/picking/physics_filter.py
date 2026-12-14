@@ -118,6 +118,20 @@ def _weighted_isotonic_non_decreasing(
     return out
 
 
+def _weighted_isotonic_min_slowness(
+    offsets_sorted: NDArray[np.float64],
+    values: NDArray[np.float64],
+    weights: NDArray[np.float64],
+    min_slowness: float,
+) -> NDArray[np.float64]:
+    """Project picks onto non-decreasing `(t - x / V_max)` to prevent infinite-velocity plateaus."""
+    if values.size <= 1 or min_slowness <= 0.0:
+        return _weighted_isotonic_non_decreasing(values, weights)
+    shifted = values - min_slowness * offsets_sorted
+    projected = _weighted_isotonic_non_decreasing(shifted, weights)
+    return projected + min_slowness * offsets_sorted
+
+
 def _velocity_cone_consensus(
     x: NDArray[np.float64],
     t: NDArray[np.float64],
@@ -174,10 +188,10 @@ def _fit_local_robust_reference(
     for idx, x0 in enumerate(all_offsets_sorted):
         # Select k_local nearest inliers in offset space with LOESS tricube distance weights
         # so sharp Layer-1 -> Layer-2 refraction crossovers do not pull near-offset direct waves
-        # onto the flatter refractor intercept. Exclude non-pinned self so boundary outliers
-        # cannot self-leverage their own reference point.
+        # onto the flatter refractor intercept. High-consensus (>= 0.70) or pinned picks anchor
+        # their local neighborhood; disagreed/low-confidence boundary points cannot self-leverage.
         dist = np.abs(inlier_x - x0)
-        not_self = (dist > 1e-6) | (inlier_w > 1.5)
+        not_self = (dist > 1e-6) | (inlier_w >= 0.70)
         pool = np.flatnonzero(not_self)
         if pool.size < 3:
             pool = np.arange(n_in)
@@ -225,8 +239,13 @@ def _fit_local_robust_reference(
         i_pos = min(i_pos, intercepts.size - 1)
         ref[idx] = float(intercepts[i_ord[i_pos]])
 
-    # Enforce strict offset monotonicity via isotonic regression on reference curve
-    ref = _weighted_isotonic_non_decreasing(ref, np.ones(n_all, dtype=np.float64))
+    # Enforce offset monotonicity bounded below by min_slowness = 1 / max_velocity_m_s
+    ref = _weighted_isotonic_min_slowness(
+        all_offsets_sorted,
+        ref,
+        np.ones(n_all, dtype=np.float64),
+        min_slowness=min_slowness,
+    )
 
     # Enforce physical maximum slowness step between adjacent offsets
     for i in range(1, n_all):
@@ -384,9 +403,14 @@ def filter_picks_physics(
     repaired_v = tv.copy()
     repaired_v[is_outlier_v] = reference_curve[sort_order_valid[is_outlier_v]]
 
-    # Gentle weighted isotonic projection guarantees offset-time monotonicity
+    # Gentle weighted minimum-slowness isotonic projection prevents non-physical flat plateaus
     iso_weights = np.where(pinned_v, 10.0, np.where(is_outlier_v, 0.25, wv))
-    monotonic_v = _weighted_isotonic_non_decreasing(repaired_v, iso_weights)
+    monotonic_v = _weighted_isotonic_min_slowness(
+        xv,
+        repaired_v,
+        iso_weights,
+        min_slowness=1.0 / cfg.max_velocity_m_s,
+    )
 
     for k, orig_idx in enumerate(sort_order_valid):
         if pinned_v[k]:
