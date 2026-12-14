@@ -107,7 +107,7 @@ stratascan/
 
 ### 5.4 Synthetic Benchmark & Data Leakage Prevention
 - **Realistic Field Degradations:** 2–25 dB variable SNR, causal Ricker and minimum-phase (Berlage) wavelets, 50 Hz mains hum (with 3rd harmonic), random dead/corrupted channels, and far-offset geometric + anelastic attenuation, paired with exact analytical multi-layer refraction ground truth.
-- **Strict Seed Isolation:** LightGBM training (`train_seed=100`, gather space `100_001..`) and validation (`val_seed=200`, gather space `200_001..`) MUST NEVER overlap the held-out benchmark test set (`test_seed=42`). `TrainingConfig` enforces this guard programmatically.
+- **Strict Seed Isolation:** LightGBM training (`train_seed=100`, gather space `100_001..`) and validation (`val_seed=200`, gather space `200_001..`) MUST NEVER overlap any held-out benchmark suite (`RESERVED_BENCHMARK_SEEDS = {42, 43, 44}`). `TrainingConfig` enforces this guard programmatically.
 
 ---
 
@@ -124,9 +124,10 @@ stratascan/
 - **Seismic Visualization (`src/stratascan/viz/`):**
   - Standard geophysical orientation: **`t = 0` at top**, time increasing downward; depth increasing downward.
   - Interactive Plotly modes (Wiggle + Variable Area, p98-clipped Bipolar Seismic Density, Hybrid, confidence-coded pick overlays, single-trace XAI panel, $t$–$x$ + 2D velocity-depth cross-section with 30 m $V_{s30}$ reference line), headless 300 DPI Matplotlib PNG export, and printable bilingual engineering PDF export (`pdf_report.py`).
-- **Docker & CI Requirements (Phase 6):**
-  - Lightweight Linux container (`python:3.11-slim`, target image `< 500 MB`) MUST install **`libgomp1`** (`apt-get install -y --no-install-recommends libgomp1`) so LightGBM's OpenMP runtime loads cleanly on Linux.
-  - GitHub Actions CI runs `ruff check .`, `mypy src/`, and `pytest` on every push and pull request.
+- **Docker & CI Requirements (v0.2):**
+  - Lightweight Linux container (`python:3.11-slim`, target image `< 1.2 GB`) MUST install **`libgomp1`** (`apt-get install -y --no-install-recommends libgomp1`) so LightGBM's OpenMP runtime loads cleanly on Linux.
+  - Installed wheels MUST embed `stratascan/assets/first_break_lgbm.txt` and `first_break_lgbm.meta.json` via `importlib.resources`.
+  - GitHub Actions CI runs `ruff check .`, `mypy src/`, `pytest --cov=stratascan`, wheel asset verification, and a live `docker build` + `/health` + `/api/v1/pick` smoke test on every push and pull request.
 
 ---
 

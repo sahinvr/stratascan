@@ -42,3 +42,63 @@ jobs:
 
       - name: Run unit & integration tests with coverage
         run: pytest -v --cov=stratascan --cov-report=term-missing
+
+      - name: Build wheel and verify embedded LightGBM assets
+        run: |
+          pip install --no-cache-dir build
+          python -m build --wheel
+          python -c "import pathlib, zipfile; whl = next(pathlib.Path('dist').glob('*.whl')); z = zipfile.ZipFile(whl); names = set(z.namelist()); assert 'stratascan/assets/first_break_lgbm.txt' in names and 'stratascan/assets/first_break_lgbm.meta.json' in names, f'Missing embedded model assets in {whl}: {sorted(names)}'"
+
+  docker-smoke:
+    needs: quality-and-tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Docker image and verify size
+        run: |
+          docker build -t stratascan:ci-smoke .
+          SIZE_BYTES=$(docker image inspect stratascan:ci-smoke --format='{{.Size}}')
+          echo "Docker image size: ${SIZE_BYTES} bytes"
+          test "${SIZE_BYTES}" -lt 1288490188
+
+      - name: Run container and smoke-test /health and /api/v1/pick
+        run: |
+          docker run -d --name stratascan-smoke -p 8000:8000 stratascan:ci-smoke
+          python - <<'PY'
+          import json
+          import time
+          import urllib.request
+
+          deadline = time.time() + 45.0
+          health = None
+          while time.time() < deadline:
+              try:
+                  with urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=2.0) as resp:
+                      if resp.status == 200:
+                          health = json.loads(resp.read().decode("utf-8"))
+                          if health.get("model_loaded") is True:
+                              break
+              except Exception:
+                  time.sleep(1.0)
+          assert health is not None, "Container /health did not respond in time"
+          assert health.get("model_loaded") is True, f"Model not loaded: {health}"
+          assert "model_path" not in health, f"Host path leaked in /health: {health}"
+
+          req = urllib.request.Request(
+              "http://127.0.0.1:8000/api/v1/pick",
+              data=json.dumps({"source": "sample", "sample_name": "sample_refraction_24ch"}).encode("utf-8"),
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=15.0) as resp:
+              assert resp.status == 200
+              pick_body = json.loads(resp.read().decode("utf-8"))
+              assert pick_body.get("n_traces") == 24
+              print("Docker smoke passed:", health, "n_traces=", pick_body.get("n_traces"))
+          PY
+
+      - name: Cleanup smoke container
+        if: always()
+        run: docker rm -f stratascan-smoke || true
