@@ -84,7 +84,7 @@ models/*
 *.lgb
 *.cbm
 
-# Local AI agent tooling & skill caches
+# Local tooling & workspace caches
 .agents/
 .hermes/
 skills-lock.json

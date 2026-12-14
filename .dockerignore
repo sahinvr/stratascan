@@ -1,0 +1,33 @@
+# Version control & local environments
+.git
+.gitignore
+.venv
+venv
+.env
+.env.*
+!.env.example
+
+# Python & tooling caches
+__pycache__
+*.py[cod]
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+coverage.xml
+htmlcov
+
+# Local agent caches & IDE files
+.agents
+.hermes
+skills-lock.json
+.DS_Store
+.idea
+.vscode
+
+# Raw/large local datasets & docs screenshots not needed inside container
+data/raw
+data/synthetic
+docs/assets
+logs
+*.log

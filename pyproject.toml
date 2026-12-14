@@ -6,10 +6,10 @@ build-backend = "hatchling.build"
 name = "stratascan"
 version = "0.1.0"
 description = "Open-source near-surface seismic processing, first-break picking, and geotechnical classification engine."
-readme = "SPEC.md"
+readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
-authors = [{ name = "StrataScan Contributors" }]
+authors = [{ name = "Veysel Rojhat Şahin" }]
 keywords = ["seismology", "geophysics", "first-break", "refraction", "vs30", "tbdy2018"]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -55,6 +55,11 @@ dev = [
     "ruff>=0.4.0,<1.0.0",
     "mypy>=1.10.0,<2.0.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/sahinvr/stratascan"
+Repository = "https://github.com/sahinvr/stratascan"
+Issues = "https://github.com/sahinvr/stratascan/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/stratascan"]
