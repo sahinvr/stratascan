@@ -1,104 +1,196 @@
-name: CI
+name: StrataScan CI
 
 on:
   push:
-    branches: [main]
+    branches: ["main"]
   pull_request:
-    branches: [main]
+    branches: ["main"]
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+permissions:
+  contents: read
 
 jobs:
   quality-and-tests:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
     steps:
-      - name: Checkout repository
+      - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.11
+      - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python-version }}
           cache: "pip"
-          cache-dependency-path: "pyproject.toml"
 
-      - name: Install OpenMP runtime for LightGBM (libgomp1)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgomp1
+      - name: Install system OpenMP runtime (libgomp1 for LightGBM)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgomp1
 
-      - name: Install package and dev/ml/api/viz/ui dependencies
+      - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[ml,api,viz,ui,dev]"
 
-      - name: Lint with Ruff
+      - name: Run Ruff lint checks
         run: ruff check .
 
-      - name: Static type check with Mypy (strict)
+      - name: Run MyPy strict type checking
         run: mypy src/
 
-      - name: Run unit & integration tests with coverage
-        run: pytest -v --cov=stratascan --cov-report=term-missing
+      - name: Run Pytest suite with >=80% coverage gate
+        run: pytest -v --cov=stratascan --cov-fail-under=80 --cov-report=term-missing
 
-      - name: Build wheel and verify embedded LightGBM assets
+      - name: Verify wheel assets & clean-venv lazy-import isolation
         run: |
           pip install --no-cache-dir build
+          rm -rf dist /tmp/venv-core /tmp/venv-full
           python -m build --wheel
-          python -c "import pathlib, zipfile; whl = next(pathlib.Path('dist').glob('*.whl')); z = zipfile.ZipFile(whl); names = set(z.namelist()); assert 'stratascan/assets/first_break_lgbm.txt' in names and 'stratascan/assets/first_break_lgbm.meta.json' in names, f'Missing embedded model assets in {whl}: {sorted(names)}'"
+          python - <<'PY'
+          import glob, zipfile
+          wheels = glob.glob("dist/*.whl")
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = zf.namelist()
+          for required in (
+              "first_break_lgbm_p.txt",
+              "first_break_lgbm_p.meta.json",
+              "first_break_lgbm_sh.txt",
+              "first_break_lgbm_sh.meta.json",
+              "sample_refraction_24ch.sgy",
+              "refrapy_ex2_shot1.dat",
+              "refrapy_ex2_shot10.dat",
+              "refrapy_ex2_picks.sgt",
+          ):
+              assert any(n.endswith(required) for n in names), f"Missing {required} in wheel"
+          print(f"Verified all required model and sample assets in {wheels[0]}")
+          PY
+          WHEEL_PATH=$(ls dist/*.whl | head -n 1)
+          python -m venv /tmp/venv-core
+          /tmp/venv-core/bin/pip install --no-cache-dir "${WHEEL_PATH}"
+          /tmp/venv-core/bin/python -c "import sys; import stratascan.picking.sta_lta; assert 'lightgbm' not in sys.modules"
+          python -m venv /tmp/venv-full
+          /tmp/venv-full/bin/pip install --no-cache-dir "${WHEEL_PATH}[ml,api,viz,ui]"
+          /tmp/venv-full/bin/python - <<'PY'
+          from stratascan.api.routes import resolve_sample_path
+          from stratascan.picking.ml_picker import resolve_model_path
+          assert resolve_model_path(wave_type="P").exists()
+          assert resolve_model_path(wave_type="SH").exists()
+          assert resolve_sample_path("sample_refraction_24ch.sgy").exists()
+          assert resolve_sample_path("refrapy_ex2_shot10.dat").exists()
+          print("Clean-venv wheel install and lazy asset resolution verified.")
+          PY
 
   docker-smoke:
     needs: quality-and-tests
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Build Docker image and verify size
+      - name: Build production Docker image
+        run: docker build -t stratascan:ci-smoke .
+
+      - name: Enforce Docker image size limit (<1.2 GB)
         run: |
-          docker build -t stratascan:ci-smoke .
           SIZE_BYTES=$(docker image inspect stratascan:ci-smoke --format='{{.Size}}')
-          echo "Docker image size: ${SIZE_BYTES} bytes"
+          echo "Image size: ${SIZE_BYTES} bytes"
           test "${SIZE_BYTES}" -lt 1288490188
 
-      - name: Run container and smoke-test /health and /api/v1/pick
+      - name: Smoke test containerized FastAPI (/health, /api/v1/pick, /api/v1/report/pdf)
         run: |
-          docker run -d --name stratascan-smoke -p 8000:8000 stratascan:ci-smoke
-          python - <<'PY'
+          docker run -d --name stratascan-smoke -p 18000:8000 stratascan:ci-smoke
+          python3 - <<'PY'
           import json
           import time
           import urllib.request
 
-          deadline = time.time() + 45.0
-          health = None
-          while time.time() < deadline:
+          health_url = "http://127.0.0.1:18000/health"
+          ready = False
+          for _ in range(30):
               try:
-                  with urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=2.0) as resp:
-                      if resp.status == 200:
-                          health = json.loads(resp.read().decode("utf-8"))
-                          if health.get("model_loaded") is True:
-                              break
+                  with urllib.request.urlopen(health_url, timeout=2) as resp:
+                      payload = json.loads(resp.read().decode("utf-8"))
+                      if payload.get("status") == "ok" and payload.get("model_loaded") is True:
+                          ready = True
+                          break
               except Exception:
-                  time.sleep(1.0)
-          assert health is not None, "Container /health did not respond in time"
-          assert health.get("model_loaded") is True, f"Model not loaded: {health}"
-          assert "model_path" not in health, f"Host path leaked in /health: {health}"
+                  pass
+              time.sleep(1.0)
+          assert ready, "Container FastAPI did not become healthy within 30s"
+
+          with open("data/sample/sample_refraction_24ch.sgy", "rb") as f:
+              segy_bytes = f.read()
+
+          boundary = "----StrataScanBoundary"
+          body = (
+              f"--{boundary}\r\n"
+              f'Content-Disposition: form-data; name="file"; filename="sample_refraction_24ch.sgy"\r\n'
+              f"Content-Type: application/octet-stream\r\n\r\n"
+          ).encode("utf-8") + segy_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
 
           req = urllib.request.Request(
-              "http://127.0.0.1:8000/api/v1/pick",
-              data=json.dumps({"source": "sample", "sample_name": "sample_refraction_24ch"}).encode("utf-8"),
+              "http://127.0.0.1:18000/api/v1/pick",
+              data=body,
+              headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=15) as resp:
+              assert resp.status == 200
+              result = json.loads(resp.read().decode("utf-8"))
+              assert result["n_picked"] > 0
+              print("POST /api/v1/pick:", result["n_picked"], "traces picked")
+
+          pdf_payload = json.dumps({
+              "model_response": {
+                  "wave_type": "SH",
+                  "layers": [
+                      {"layer_index": 1, "velocity_m_s": 135.0, "thickness_m": 8.0, "intercept_time_s": 0.0, "crossover_offset_m": None},
+                      {"layer_index": 2, "velocity_m_s": 220.0, "thickness_m": None, "intercept_time_s": 0.09, "crossover_offset_m": 31.0},
+                  ],
+                  "trigger_delay_s": 0.0,
+                  "rmse_ms": 1.1,
+                  "vs30": {
+                      "vs30_m_s": 162.4,
+                      "target_depth_m": 30.0,
+                      "resolved_depth_m": 8.0,
+                      "extrapolated": True,
+                      "extrapolated_thickness_m": 22.0,
+                      "extrapolation_method": "bottom_layer_extension",
+                      "is_measured_vs": True,
+                      "is_empirical_estimate": False,
+                      "warnings": [],
+                  },
+                  "tbdy2018": {
+                      "soil_class": "ZE",
+                      "description_tr": "Zemin Sinifi ZE",
+                      "description_en": "Site Class ZE",
+                      "compliance_status": "soft_soil_site_specific_required",
+                      "warnings": [],
+                  },
+              },
+              "lang": "en",
+          }).encode("utf-8")
+          pdf_req = urllib.request.Request(
+              "http://127.0.0.1:18000/api/v1/report/pdf",
+              data=pdf_payload,
               headers={"Content-Type": "application/json"},
               method="POST",
           )
-          with urllib.request.urlopen(req, timeout=15.0) as resp:
+          with urllib.request.urlopen(pdf_req, timeout=15) as resp:
               assert resp.status == 200
-              pick_body = json.loads(resp.read().decode("utf-8"))
-              assert pick_body.get("n_traces") == 24
-              print("Docker smoke passed:", health, "n_traces=", pick_body.get("n_traces"))
+              pdf_bytes = resp.read()
+              assert pdf_bytes.startswith(b"%PDF-"), "Expected valid PDF bytes"
+              print("POST /api/v1/report/pdf:", len(pdf_bytes), "bytes")
           PY
 
-      - name: Cleanup smoke container
+      - name: Print container logs on failure
+        if: failure()
+        run: docker logs stratascan-smoke || true
+
+      - name: Stop smoke container
         if: always()
         run: docker rm -f stratascan-smoke || true

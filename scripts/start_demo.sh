@@ -24,14 +24,21 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 echo "Waiting for StrataScan FastAPI on http://127.0.0.1:8000/health ..."
-python - <<'PY'
+API_PID="${API_PID}" python - <<'PY'
 import json
+import os
 import sys
 import time
 import urllib.request
 
 url = "http://127.0.0.1:8000/health"
+api_pid = int(os.environ["API_PID"])
 for attempt in range(45):
+    try:
+        os.kill(api_pid, 0)
+    except OSError:
+        print("ERROR: StrataScan API process exited prematurely during startup.", file=sys.stderr)
+        sys.exit(1)
     try:
         with urllib.request.urlopen(url, timeout=2) as resp:
             if resp.status == 200:

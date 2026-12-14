@@ -19,7 +19,7 @@
 
 ## 3. Tech Stack
 - **Language:** Python 3.11+
-- **Seismic & Scientific:** `obspy`, `numpy`, `scipy`, `swprocess` (optional/MASW module), `lightgbm`, `scikit-learn`
+- **Seismic & Scientific:** `obspy`, `numpy`, `scipy`, `swprocess` (optional/MASW module), `lightgbm`
 - **Backend & Validation:** `fastapi`, `uvicorn`, `pydantic`, `structlog`
 - **UI & Visualization:** `streamlit`, `plotly`
 - **Testing & Quality:** `pytest`, `pytest-cov`, `httpx`, `ruff`, `mypy`
@@ -92,7 +92,7 @@ stratascan/
 
 ### 5.2 Signal Preprocessing, Hybrid Picking & Confidence Scoring
 - **Preprocessing & Channel QC:** Linear/DC detrending, Butler–Russell harmonic (or IIR) 50 Hz mains-hum suppression, configurable Butterworth bandpass (`zero_phase=False` causal and `zero_phase=True` zero-phase), peak/AGC normalization, and robust local/global dead & corrupted channel detection.
-- **Dual-Phase ML & Physics Filter:** Feature extraction computes 39 scale-invariant multi-scale features jointly from both causal (`zero_phase=False`) and zero-phase (`zero_phase=True`) traces to control filter precursor ringing and group-delay bias. A compact native LightGBM model (`models/first_break_lgbm.txt`, <5 MB) is fused with STA/LTA and Maeda AIC, then filtered by a physics-informed velocity-cone consensus + local Theil-Sen + weighted isotonic (PAVA) offset-monotonicity filter.
+- **Dual-Phase ML & Physics Filter:** Feature extraction computes 39 scale-invariant multi-scale features jointly from both causal (`zero_phase=False`) and zero-phase (`zero_phase=True`) traces to control filter precursor ringing and group-delay bias. Strictly causal STA/LTA (with consecutive-sample trigger persistence) and causal Maeda AIC operate without future lookahead, fused with wave-type-dedicated native LightGBM boosters (`models/first_break_lgbm_p.txt` ~805 KB for P-wave; `models/first_break_lgbm_sh.txt` ~841 KB for SH-wave; <5 MB each) and filtered by a physics-informed velocity-cone consensus + local Theil-Sen + min-slowness weighted isotonic (PAVA) monotonicity filter.
 - **Confidence & Human-in-the-Loop (HIL):** Every trace outputs a calibrated `[0, 1]` confidence score mapped to `high` / `medium` / `low` alongside an explicit `flagged_reason` (`dead_channel`, `corrupted_channel`, `physics_outlier_corrected`, `low_local_snr`, `picker_disagreement`, `low_ml_confidence`) and supports manual pick overrides.
 
 ### 5.3 $V_{s30}$ & Deterministic TBDY 2018 Classification
@@ -125,9 +125,9 @@ stratascan/
   - Standard geophysical orientation: **`t = 0` at top**, time increasing downward; depth increasing downward.
   - Interactive Plotly modes (Wiggle + Variable Area, p98-clipped Bipolar Seismic Density, Hybrid, confidence-coded pick overlays, single-trace XAI panel, $t$–$x$ + 2D velocity-depth cross-section with 30 m $V_{s30}$ reference line), headless 300 DPI Matplotlib PNG export, and printable bilingual engineering PDF export (`pdf_report.py`).
 - **Docker & CI Requirements (v0.2):**
-  - Lightweight Linux container (`python:3.11-slim`, target image `< 1.2 GB`) MUST install **`libgomp1`** (`apt-get install -y --no-install-recommends libgomp1`) so LightGBM's OpenMP runtime loads cleanly on Linux.
-  - Installed wheels MUST embed `stratascan/assets/first_break_lgbm.txt` and `first_break_lgbm.meta.json` via `importlib.resources`.
-  - GitHub Actions CI runs `ruff check .`, `mypy src/`, `pytest --cov=stratascan`, wheel asset verification, and a live `docker build` + `/health` + `/api/v1/pick` smoke test on every push and pull request.
+  - Multi-stage lightweight Linux container (`python:3.11-slim`, target image `< 1.2 GB`, dependency layer cached, non-root `stratascan` user, `HEALTHCHECK` on `/health` checking `model_loaded`) MUST install **`libgomp1`** (`apt-get install -y --no-install-recommends libgomp1`) so LightGBM's OpenMP runtime loads cleanly on Linux.
+  - Installed wheels MUST embed `stratascan/assets/first_break_lgbm_p.txt` (+ `.meta.json`), `first_break_lgbm_sh.txt` (+ `.meta.json`), and `stratascan/assets/samples/` (including `sample_refraction_24ch.sgy`, `refrapy_ex2_shot1.dat`, `refrapy_ex2_shot10.dat`, `refrapy_ex2_picks.sgt`) via `importlib.resources`.
+  - GitHub Actions CI (`permissions: contents: read`) runs across Python `3.11` & `3.12` (`ruff check .`, `mypy src/`, `pytest -v --cov=stratascan --cov-fail-under=80`, wheel asset + clean-venv lazy-import isolation checks) plus a live `docker build` + `/health` + `/api/v1/pick` + `/api/v1/report/pdf` smoke test on every push and pull request.
 
 ---
 

@@ -1,18 +1,19 @@
-"""Reproducible SNR benchmark comparing STA/LTA, AIC, LightGBM, and Hybrid+Physics Ensemble.
+"""Reproducible SNR benchmark comparing classical, physics-filtered, LightGBM, and Hybrid pickers.
 
-Evaluates MAE (ms), RMSE (ms), and within-2 ms accuracy on a fixed held-out test set
-(`seed=42`, strictly disjoint from LightGBM `train_seed=100` / `val_seed=200`) across:
-- 2-5 dB (low SNR)
-- 5-10 dB (medium SNR)
-- 10-20 dB (high SNR)
-
-Also reports:
-- Causal (`zero_phase=False`) vs Zero-Phase (`zero_phase=True`) filter bias & accuracy comparison
-- End-to-end consistency verification on `data/sample/sample_refraction_24ch.sgy`
+Evaluates MAE (ms), RMSE (ms), within-2 ms accuracy, and pick rate on strictly disjoint held-out
+synthetic test suites (`seed=42/43/44` vs LightGBM `train_seed=100` / `val_seed=200`) plus bundled
+MIT Refrapy real-field shots (`refrapy_ex2_shot1.dat` and `refrapy_ex2_shot10.dat`):
+- Suite 1 (`seed=42`): P-wave across 2-5, 5-10, 10-20 dB SNR + Causal vs Zero-Phase filter ablation
+- Suite 2 (`seed=43`): P-wave with 8-16x Rayleigh ground roll + scattered seismic coda
+- Suite 3 (`seed=44`): Hardened SH shear-wave (15 two-layer + 15 three-layer gathers, faulty traces)
+  using the dedicated SH LightGBM model and TBDY 2018 Vs30/ZE verification
+- Real-Field (`--real-field`): Multi-shot MIT Refrapy Ex2 SGT ground truth + Human GT vs
+  `AIC+Physics` vs `Hybrid+Physics` 1D velocity models (`t0=0` fixed and `t0=auto`)
 
 Usage:
     python benchmarks/run_benchmark.py
-    python benchmarks/run_benchmark.py --gathers-per-bucket 12 --seed 42
+    python benchmarks/run_benchmark.py --real-field
+    python benchmarks/run_benchmark.py --extra-field-dir data/raw/real_field
 """
 
 from __future__ import annotations
@@ -34,16 +35,17 @@ from stratascan.io.synthetic import (
     generate_synthetic_gather,
 )
 from stratascan.logging import configure_logging
-from stratascan.modeling.refraction import fit_refraction_model
+from stratascan.modeling.refraction import RefractionConfig, fit_refraction_model
 from stratascan.modeling.vs30 import VsLayer, compute_vs30, compute_vs30_from_refraction_model
 from stratascan.picking.aic import AICConfig, pick_gather_aic
 from stratascan.picking.ensemble import EnsembleConfig, pick_gather_ensemble
 from stratascan.picking.features import preprocess_dual_phase
 from stratascan.picking.ml_picker import (
-    DEFAULT_MODEL_PATH,
     LightGBMFirstBreakPicker,
     MLPickerConfig,
+    resolve_model_path,
 )
+from stratascan.picking.physics_filter import PhysicsFilterConfig, filter_picks_physics
 from stratascan.picking.sta_lta import STALTAConfig, pick_gather_sta_lta
 from stratascan.preprocessing.filters import PreprocessingConfig
 from stratascan.standards.tbdy2018 import classify_tbdy2018
@@ -54,19 +56,20 @@ SNR_BUCKETS: tuple[tuple[str, float, float], ...] = (
     ("10-20 dB", 10.0, 20.0),
 )
 
-SAMPLE_SEGY_PATH = (
-    Path(__file__).resolve().parents[1] / "data" / "sample" / "sample_refraction_24ch.sgy"
-)
-REFRAPY_EX2_PATH = (
-    Path(__file__).resolve().parents[1] / "data" / "sample" / "refrapy_ex2_shot1.dat"
-)
-REFRAPY_EX2_GT_MS: tuple[float, ...] = (
-    5.067, 23.665, 38.416, 52.205, 64.069, 68.559, 70.589, 72.620,
-    74.651, 80.103, 81.385, 82.989, 83.550, 84.111, 84.672, 85.554,
-    86.997, 88.119, 90.471, 92.822, 95.174, 96.670, 98.167, 99.663,
-)
+_DATA_SAMPLE_DIR = Path(__file__).resolve().parents[1] / "data" / "sample"
+SAMPLE_SEGY_PATH = _DATA_SAMPLE_DIR / "sample_refraction_24ch.sgy"
+REFRAPY_EX2_SHOT1_PATH = _DATA_SAMPLE_DIR / "refrapy_ex2_shot1.dat"
+REFRAPY_EX2_SHOT10_PATH = _DATA_SAMPLE_DIR / "refrapy_ex2_shot10.dat"
+REFRAPY_EX2_SGT_PATH = _DATA_SAMPLE_DIR / "refrapy_ex2_picks.sgt"
 
-METHODS: tuple[str, ...] = ("STA/LTA", "AIC", "LightGBM", "Hybrid+Physics")
+METHODS: tuple[str, ...] = (
+    "STA/LTA",
+    "STA/LTA+Physics",
+    "AIC",
+    "AIC+Physics",
+    "LightGBM",
+    "Hybrid+Physics",
+)
 
 
 @dataclass(frozen=True)
@@ -115,25 +118,102 @@ class SampleConsistencyReport:
 
 @dataclass(frozen=True)
 class SHClassificationReport:
-    """Suite 3 SH shear-wave & TBDY 2018 ZE evaluation summary."""
+    """Suite 3 hardened SH shear-wave & TBDY 2018 evaluation summary."""
 
     n_gathers: int
+    n_two_layer: int
+    n_three_layer: int
     picker_rows: list[BenchmarkRow]
     vs30_mae_m_s: float
+    vs30_max_err_m_s: float
+    mean_extrapolated_pct: float
+    two_layer_vs30_mae_m_s: float
+    two_layer_max_err_m_s: float
+    two_layer_extrapolated_pct: float
+    three_layer_vs30_mae_m_s: float
+    three_layer_max_err_m_s: float
+    three_layer_extrapolated_pct: float
     soil_class_accuracy_pct: float
     ze_recall_pct: float
     n_ze_true: int
 
 
 @dataclass(frozen=True)
-class RealFieldReport:
-    """Evaluated benchmark against MIT Refrapy `refrapy_ex2_shot1.dat` human ground truth."""
+class RefractionModelSummary:
+    """Compact summary of a fitted 1D refraction velocity model."""
 
-    file_path: str
-    n_traces: int
-    picker_rows: list[BenchmarkRow]
+    source: str
+    delay_mode: str
     layer_velocities_m_s: tuple[float, ...]
-    refraction_rmse_ms: float
+    layer_thicknesses_m: tuple[float, ...]
+    rmse_ms: float
+
+
+@dataclass(frozen=True)
+class RealFieldShotReport:
+    """Real-field evaluation for a single SEG-2 shot against SGT ground truth."""
+
+    shot_name: str
+    file_path: str
+    sgt_shot_id: int
+    n_traces: int
+    n_gt_picks: int
+    picker_rows: list[BenchmarkRow]
+    refraction_models: list[RefractionModelSummary]
+
+
+@dataclass(frozen=True)
+class RealFieldReport:
+    """Combined multi-shot real-field benchmark summary."""
+
+    shots: list[RealFieldShotReport]
+    combined_picker_rows: list[BenchmarkRow]
+
+
+def parse_sgt_picks(sgt_path: Path) -> tuple[dict[int, float], dict[int, dict[int, float]]]:
+    """Parse BERT/Refrapy `.sgt` sensor positions and human first-break picks.
+
+    Returns:
+        `(sensor_x_by_id, picks_by_shot)` where IDs are 1-based integers.
+    """
+    lines = [
+        raw.strip()
+        for raw in sgt_path.read_text(encoding="utf-8").splitlines()
+        if raw.strip()
+    ]
+    n_sensors = int(lines[0].split("#", 1)[0].strip())
+
+    sensor_x_by_id: dict[int, float] = {}
+    idx = 1
+    sensor_id = 1
+    while idx < len(lines) and sensor_id <= n_sensors:
+        line = lines[idx]
+        idx += 1
+        if line.startswith("#"):
+            continue
+        parts = line.split()
+        sensor_x_by_id[sensor_id] = float(parts[0])
+        sensor_id += 1
+
+    while idx < len(lines) and lines[idx].startswith("#"):
+        idx += 1
+    n_measurements = int(lines[idx].split("#", 1)[0].strip())
+    idx += 1
+
+    picks_by_shot: dict[int, dict[int, float]] = {}
+    parsed = 0
+    while idx < len(lines) and parsed < n_measurements:
+        line = lines[idx]
+        idx += 1
+        if line.startswith("#"):
+            continue
+        shot_s, geo_s, time_s = line.split()[:3]
+        shot_id = int(shot_s)
+        geo_id = int(geo_s)
+        picks_by_shot.setdefault(shot_id, {})[geo_id] = float(time_s)
+        parsed += 1
+
+    return sensor_x_by_id, picks_by_shot
 
 
 def _evaluate_errors(
@@ -193,7 +273,7 @@ def _generate_benchmark_suite(
     n_traces: int,
     seed: int,
 ) -> list[tuple[str, list[SyntheticGather]]]:
-    """Generate exact Phase 2/3 held-out benchmark gathers across the 3 SNR buckets."""
+    """Generate exact held-out P-wave benchmark gathers across the 3 SNR buckets."""
     rng = np.random.default_rng(seed)
     wavelets: tuple[WaveletType, ...] = ("ricker", "minimum_phase")
     suite: list[tuple[str, list[SyntheticGather]]] = []
@@ -240,10 +320,10 @@ def run_benchmark(
     gathers_per_bucket: int = 12,
     n_traces: int = 24,
     seed: int = 42,
-    model_path: Path = DEFAULT_MODEL_PATH,
+    model_path: Path | None = None,
 ) -> tuple[list[BenchmarkRow], list[FilterComparisonRow]]:
-    """Run fair P-wave SNR benchmark (all methods Causal zero_phase=False vs Dual-Phase ML)
-    plus an explicit Causal vs Zero-Phase filter ablation table."""
+    """Run fair P-wave 6-method SNR benchmark plus Causal vs Zero-Phase filter ablation."""
+    p_model = resolve_model_path(model_path, wave_type="P")
     prep_causal_cfg = PreprocessingConfig(
         detrend_mode="linear",
         notch_freq_hz=50.0,
@@ -266,14 +346,16 @@ def run_benchmark(
         zero_phase=True,
         normalization="peak",
     )
-    sta_lta_cfg = STALTAConfig.for_wave_type("P")
+    sta_cfg = STALTAConfig.for_wave_type("P")
     aic_cfg = AICConfig()
-    ml_picker = LightGBMFirstBreakPicker(MLPickerConfig(model_path=model_path))
+    phys_cfg = PhysicsFilterConfig.for_wave_type("P")
+    ml_picker = LightGBMFirstBreakPicker(MLPickerConfig(model_path=p_model, wave_type="P"))
     ens_cfg = EnsembleConfig(
         prep_config=prep_causal_cfg,
-        sta_lta_config=sta_lta_cfg,
+        sta_lta_config=sta_cfg,
         aic_config=aic_cfg,
-        ml_config=MLPickerConfig(model_path=model_path),
+        ml_config=MLPickerConfig(model_path=p_model, wave_type="P"),
+        physics_config=phys_cfg,
         wave_type="P",
     )
 
@@ -294,17 +376,30 @@ def run_benchmark(
         bucket_healthy = 0
 
         for syn in gathers:
-            prep_causal, prep_zp = preprocess_dual_phase(syn.gather, prep_zp_cfg)
-            qc_mask = prep_causal.qc.valid_mask
-
-            sta_c = pick_gather_sta_lta(prep_causal.gather, config=sta_lta_cfg, valid_mask=qc_mask)
-            aic_c = pick_gather_aic(prep_causal.gather, config=aic_cfg, valid_mask=qc_mask)
-            sta_zp = pick_gather_sta_lta(prep_zp.gather, config=sta_lta_cfg, valid_mask=qc_mask)
-            aic_zp = pick_gather_aic(prep_zp.gather, config=aic_cfg, valid_mask=qc_mask)
+            prep_c, prep_z = preprocess_dual_phase(syn.gather, prep_zp_cfg)
+            qc_mask = prep_c.qc.valid_mask
+            sta_c = pick_gather_sta_lta(prep_c.gather, config=sta_cfg, valid_mask=qc_mask)
+            aic_c = pick_gather_aic(prep_c.gather, config=aic_cfg, valid_mask=qc_mask)
+            sta_zp = pick_gather_sta_lta(prep_z.gather, config=sta_cfg, valid_mask=qc_mask)
+            aic_zp = pick_gather_aic(prep_z.gather, config=aic_cfg, valid_mask=qc_mask)
+            sta_phys = filter_picks_physics(
+                syn.gather.offsets_m,
+                sta_c.pick_times_s,
+                scores=sta_c.scores,
+                valid_mask=qc_mask,
+                config=phys_cfg,
+            )
+            aic_phys = filter_picks_physics(
+                syn.gather.offsets_m,
+                aic_c.pick_times_s,
+                scores=aic_c.scores,
+                valid_mask=qc_mask,
+                config=phys_cfg,
+            )
             ml_res = ml_picker.pick_gather(
                 syn.gather,
-                prep_causal=prep_causal,
-                prep_zero_phase=prep_zp,
+                prep_causal=prep_c,
+                prep_zero_phase=prep_z,
                 valid_mask=qc_mask,
             )
             ens_res = pick_gather_ensemble(syn.gather, config=ens_cfg, ml_picker=ml_picker)
@@ -317,10 +412,19 @@ def run_benchmark(
                 total_healthy_overall += 1
                 truth_s = float(syn.first_breaks_s[tr_idx])
 
-                # Fair primary table: classical pickers & hybrid ensemble use causal filtering
                 method_preds = (
                     ("STA/LTA", sta_c.valid_mask[tr_idx], sta_c.pick_times_s[tr_idx]),
+                    (
+                        "STA/LTA+Physics",
+                        bool(qc_mask[tr_idx]) and np.isfinite(sta_phys.filtered_times_s[tr_idx]),
+                        sta_phys.filtered_times_s[tr_idx],
+                    ),
                     ("AIC", aic_c.valid_mask[tr_idx], aic_c.pick_times_s[tr_idx]),
+                    (
+                        "AIC+Physics",
+                        bool(qc_mask[tr_idx]) and np.isfinite(aic_phys.filtered_times_s[tr_idx]),
+                        aic_phys.filtered_times_s[tr_idx],
+                    ),
                     (
                         "LightGBM",
                         ml_res.picks.valid_mask[tr_idx],
@@ -393,16 +497,18 @@ def _collect_picker_suite_rows(
     wave_type: str,
     model_path: Path,
 ) -> list[BenchmarkRow]:
-    """Evaluate Causal STA/LTA, Causal AIC, LightGBM, and Hybrid+Physics on a synthetic suite."""
+    """Evaluate all 6 methods (including +Physics ablations) on a synthetic suite."""
     wt = "SH" if wave_type == "SH" else "P"
     sta_cfg = STALTAConfig.for_wave_type(wt)
     aic_cfg = AICConfig()
-    ml_picker = LightGBMFirstBreakPicker(MLPickerConfig(model_path=model_path))
+    phys_cfg = PhysicsFilterConfig.for_wave_type(wt)
+    ml_picker = LightGBMFirstBreakPicker(MLPickerConfig(model_path=model_path, wave_type=wt))
     ens_cfg = EnsembleConfig(
         prep_config=prep_cfg,
         sta_lta_config=sta_cfg,
         aic_config=aic_cfg,
-        ml_config=MLPickerConfig(model_path=model_path),
+        ml_config=MLPickerConfig(model_path=model_path, wave_type=wt),
+        physics_config=phys_cfg,
         wave_type=wt,
     )
     rows: list[BenchmarkRow] = []
@@ -417,6 +523,20 @@ def _collect_picker_suite_rows(
             qc_mask = prep_c.qc.valid_mask
             sta_res = pick_gather_sta_lta(prep_c.gather, config=sta_cfg, valid_mask=qc_mask)
             aic_res = pick_gather_aic(prep_c.gather, config=aic_cfg, valid_mask=qc_mask)
+            sta_phys = filter_picks_physics(
+                syn.gather.offsets_m,
+                sta_res.pick_times_s,
+                scores=sta_res.scores,
+                valid_mask=qc_mask,
+                config=phys_cfg,
+            )
+            aic_phys = filter_picks_physics(
+                syn.gather.offsets_m,
+                aic_res.pick_times_s,
+                scores=aic_res.scores,
+                valid_mask=qc_mask,
+                config=phys_cfg,
+            )
             ml_res = ml_picker.pick_gather(
                 syn.gather,
                 prep_causal=prep_c,
@@ -434,7 +554,17 @@ def _collect_picker_suite_rows(
                 truth_s = float(syn.first_breaks_s[tr_idx])
                 preds = (
                     ("STA/LTA", sta_res.valid_mask[tr_idx], sta_res.pick_times_s[tr_idx]),
+                    (
+                        "STA/LTA+Physics",
+                        bool(qc_mask[tr_idx]) and np.isfinite(sta_phys.filtered_times_s[tr_idx]),
+                        sta_phys.filtered_times_s[tr_idx],
+                    ),
                     ("AIC", aic_res.valid_mask[tr_idx], aic_res.pick_times_s[tr_idx]),
+                    (
+                        "AIC+Physics",
+                        bool(qc_mask[tr_idx]) and np.isfinite(aic_phys.filtered_times_s[tr_idx]),
+                        aic_phys.filtered_times_s[tr_idx],
+                    ),
                     (
                         "LightGBM",
                         ml_res.picks.valid_mask[tr_idx],
@@ -448,9 +578,7 @@ def _collect_picker_suite_rows(
                         b_errs[name].append(err_ms)
                         all_errors[name].append(err_ms)
         for method in METHODS:
-            rows.append(
-                _evaluate_errors(bucket_label, method, b_errs[method], b_healthy)
-            )
+            rows.append(_evaluate_errors(bucket_label, method, b_errs[method], b_healthy))
     if len(suite) > 1:
         for method in METHODS:
             rows.append(_evaluate_errors("Overall", method, all_errors[method], total_healthy))
@@ -462,9 +590,10 @@ def run_ground_roll_benchmark(
     n_gathers: int = 12,
     n_traces: int = 24,
     seed: int = 43,
-    model_path: Path = DEFAULT_MODEL_PATH,
+    model_path: Path | None = None,
 ) -> list[BenchmarkRow]:
-    """Suite 2 (seed=43): P-wave gathers contaminated with 8-16x Rayleigh ground roll."""
+    """Suite 2 (`seed=43`): P-wave gathers with 8-16x Rayleigh ground roll + scattered coda."""
+    p_model = resolve_model_path(model_path, wave_type="P")
     rng = np.random.default_rng(seed)
     gathers: list[SyntheticGather] = []
     for g_idx in range(n_gathers):
@@ -496,6 +625,8 @@ def run_ground_roll_benchmark(
                     add_mains_hum=True,
                     mains_freq_hz=50.0,
                     mains_hum_ratio=float(rng.uniform(0.08, 0.18)),
+                    add_coda=True,
+                    coda_amp_ratio=0.20,
                     apply_far_offset_attenuation=True,
                     dead_trace_probability=0.04,
                     corrupted_trace_probability=0.04,
@@ -517,38 +648,58 @@ def run_ground_roll_benchmark(
         zero_phase=False,
     )
     return _collect_picker_suite_rows(
-        [("Ground-Roll (8-16x)", gathers)],
+        [("Ground-Roll (8-16x + Coda)", gathers)],
         prep_cfg=prep_cfg,
         wave_type="P",
-        model_path=model_path,
+        model_path=p_model,
     )
 
 
 def run_sh_ze_benchmark(
     *,
-    n_gathers: int = 16,
+    n_gathers: int = 30,
     n_traces: int = 24,
     seed: int = 44,
-    model_path: Path = DEFAULT_MODEL_PATH,
+    model_path: Path | None = None,
 ) -> SHClassificationReport:
-    """Suite 3 (seed=44): SH shear-wave & TBDY 2018 ZE classification (Vs=80-450 m/s, +-pol)."""
+    """Suite 3 (`seed=44`): Hardened SH suite (15 2-layer + 15 3-layer gathers, faulty traces)."""
+    sh_model = resolve_model_path(model_path, wave_type="SH")
     rng = np.random.default_rng(seed)
+    n_two_layer = n_gathers // 2
+    n_three_layer = n_gathers - n_two_layer
     gathers: list[SyntheticGather] = []
     true_models: list[LayerModel] = []
-    for g_idx in range(n_gathers):
-        # First half covers soft ZE soils (Vs < 180 m/s); second half covers ZD/ZC soils
-        if g_idx < n_gathers // 2:
-            vs1 = float(rng.uniform(85.0, 145.0))
-            vs2 = vs1 + float(rng.uniform(45.0, 110.0))
-            h1 = float(rng.uniform(5.0, 12.0))
-        else:
-            vs1 = float(rng.uniform(160.0, 290.0))
-            vs2 = vs1 + float(rng.uniform(100.0, 220.0))
-            h1 = float(rng.uniform(5.0, 11.0))
 
-        model = LayerModel(velocities_m_s=(vs1, vs2), thicknesses_m=(h1,))
+    for g_idx in range(n_gathers):
+        is_three_layer = g_idx >= n_two_layer
+        is_ze_target = (g_idx % 2) == 0
+        if not is_three_layer:
+            if is_ze_target:
+                vs1 = float(rng.uniform(85.0, 145.0))
+                vs2 = vs1 + float(rng.uniform(45.0, 110.0))
+            else:
+                vs1 = float(rng.uniform(170.0, 290.0))
+                vs2 = vs1 + float(rng.uniform(100.0, 220.0))
+            h1 = float(rng.uniform(5.0, 12.0))
+            model = LayerModel(velocities_m_s=(vs1, vs2), thicknesses_m=(h1,))
+            spacing = 2.0
+        else:
+            if is_ze_target:
+                vs1 = float(rng.uniform(95.0, 140.0))
+                vs2 = vs1 + float(rng.uniform(40.0, 85.0))
+                vs3 = vs2 + float(rng.uniform(120.0, 240.0))
+            else:
+                vs1 = float(rng.uniform(170.0, 240.0))
+                vs2 = vs1 + float(rng.uniform(90.0, 160.0))
+                vs3 = vs2 + float(rng.uniform(160.0, 280.0))
+            h1 = float(rng.uniform(3.5, 6.5))
+            # 3-layer deep contrast spanning 14-22 m total thickness
+            h2 = float(rng.uniform(14.0, 22.0)) - h1
+            model = LayerModel(velocities_m_s=(vs1, vs2, vs3), thicknesses_m=(h1, h2))
+            spacing = 3.5
+
         true_models.append(model)
-        offsets_preview = 2.0 + np.arange(n_traces, dtype=np.float64) * 2.0
+        offsets_preview = 2.0 + np.arange(n_traces, dtype=np.float64) * spacing
         delay = float(rng.uniform(0.0, 0.010))
         fb_prev, _ = compute_refraction_first_breaks(offsets_preview, model, trigger_delay_s=delay)
         rec_len = max(0.50, min(1.50, float(np.max(fb_prev)) / 0.78))
@@ -558,20 +709,22 @@ def run_sh_ze_benchmark(
                 SyntheticConfig(
                     n_traces=n_traces,
                     near_offset_m=2.0,
-                    receiver_spacing_m=2.0,
+                    receiver_spacing_m=spacing,
                     sampling_rate_hz=2000.0,
                     record_length_s=rec_len,
                     layer_model=model,
                     wavelet_type="minimum_phase" if g_idx % 2 == 0 else "ricker",
                     dominant_freq_hz=float(rng.uniform(15.0, 45.0)),
                     polarity=pol,
-                    snr_db=float(np.linspace(6.0, 20.0, num=n_gathers)[g_idx]),
+                    snr_db=float(np.linspace(4.0, 20.0, num=n_gathers)[g_idx]),
                     add_mains_hum=True,
                     mains_freq_hz=50.0,
                     mains_hum_ratio=0.10,
+                    add_coda=True,
+                    coda_amp_ratio=0.18,
                     apply_far_offset_attenuation=True,
-                    dead_trace_probability=0.0,
-                    corrupted_trace_probability=0.0,
+                    dead_trace_probability=0.04,
+                    corrupted_trace_probability=0.04,
                     trigger_delay_s=delay,
                     seed=int(seed * 100 + g_idx),
                 )
@@ -586,29 +739,35 @@ def run_sh_ze_benchmark(
         zero_phase=False,
     )
     picker_rows = _collect_picker_suite_rows(
-        [("SH Wave (15-45 Hz)", gathers)],
+        [("SH Wave (2L+3L, Faulty)", gathers)],
         prep_cfg=prep_cfg,
         wave_type="SH",
-        model_path=model_path,
+        model_path=sh_model,
     )
 
-    ml_picker = LightGBMFirstBreakPicker(MLPickerConfig(model_path=model_path))
+    ml_picker = LightGBMFirstBreakPicker(MLPickerConfig(model_path=sh_model, wave_type="SH"))
     ens_cfg = EnsembleConfig(
         prep_config=prep_cfg,
-        ml_config=MLPickerConfig(model_path=model_path),
+        sta_lta_config=STALTAConfig.for_wave_type("SH"),
+        ml_config=MLPickerConfig(model_path=sh_model, wave_type="SH"),
+        physics_config=PhysicsFilterConfig.for_wave_type("SH"),
         wave_type="SH",
     )
-    vs30_errs: list[float] = []
+
+    vs30_errs_2l: list[float] = []
+    vs30_errs_3l: list[float] = []
+    extrap_pct_2l: list[float] = []
+    extrap_pct_3l: list[float] = []
     exact_matches = 0
     ze_true = 0
     ze_recalled = 0
-    for syn, model in zip(gathers, true_models, strict=True):
-        true_vs30 = compute_vs30(
-            [
-                VsLayer(thickness_m=model.thicknesses_m[0], vs_m_s=model.velocities_m_s[0]),
-                VsLayer(thickness_m=None, vs_m_s=model.velocities_m_s[1]),
-            ]
-        ).vs30_m_s
+
+    for g_idx, (syn, model) in enumerate(zip(gathers, true_models, strict=True)):
+        true_layers = [
+            VsLayer(thickness_m=model.thicknesses_m[i], vs_m_s=model.velocities_m_s[i])
+            for i in range(len(model.thicknesses_m))
+        ] + [VsLayer(thickness_m=None, vs_m_s=model.velocities_m_s[-1])]
+        true_vs30 = compute_vs30(true_layers).vs30_m_s
         true_cls = classify_tbdy2018(true_vs30).soil_class.value
 
         ens_res = pick_gather_ensemble(syn.gather, config=ens_cfg, ml_picker=ml_picker)
@@ -618,10 +777,19 @@ def run_sh_ze_benchmark(
             wave_type="SH",
             valid_mask=ens_res.valid_mask,
         )
-        pred_vs30 = compute_vs30_from_refraction_model(ref).vs30_m_s
+        vs30_res = compute_vs30_from_refraction_model(ref)
+        pred_vs30 = vs30_res.vs30_m_s
         pred_cls = classify_tbdy2018(pred_vs30).soil_class.value
+        extrap_pct = 100.0 * vs30_res.extrapolated_thickness_m / vs30_res.target_depth_m
+        err = abs(pred_vs30 - true_vs30)
 
-        vs30_errs.append(abs(pred_vs30 - true_vs30))
+        if g_idx < n_two_layer:
+            vs30_errs_2l.append(err)
+            extrap_pct_2l.append(extrap_pct)
+        else:
+            vs30_errs_3l.append(err)
+            extrap_pct_3l.append(extrap_pct)
+
         if pred_cls == true_cls:
             exact_matches += 1
         if true_cls == "ZE":
@@ -629,86 +797,218 @@ def run_sh_ze_benchmark(
             if pred_cls == "ZE":
                 ze_recalled += 1
 
+    all_errs = vs30_errs_2l + vs30_errs_3l
+    all_extrap = extrap_pct_2l + extrap_pct_3l
     return SHClassificationReport(
         n_gathers=n_gathers,
+        n_two_layer=n_two_layer,
+        n_three_layer=n_three_layer,
         picker_rows=picker_rows,
-        vs30_mae_m_s=float(np.mean(vs30_errs)),
+        vs30_mae_m_s=float(np.mean(all_errs)),
+        vs30_max_err_m_s=float(np.max(all_errs)),
+        mean_extrapolated_pct=float(np.mean(all_extrap)),
+        two_layer_vs30_mae_m_s=float(np.mean(vs30_errs_2l)) if vs30_errs_2l else 0.0,
+        two_layer_max_err_m_s=float(np.max(vs30_errs_2l)) if vs30_errs_2l else 0.0,
+        two_layer_extrapolated_pct=float(np.mean(extrap_pct_2l)) if extrap_pct_2l else 0.0,
+        three_layer_vs30_mae_m_s=float(np.mean(vs30_errs_3l)) if vs30_errs_3l else 0.0,
+        three_layer_max_err_m_s=float(np.max(vs30_errs_3l)) if vs30_errs_3l else 0.0,
+        three_layer_extrapolated_pct=float(np.mean(extrap_pct_3l)) if extrap_pct_3l else 0.0,
         soil_class_accuracy_pct=100.0 * exact_matches / n_gathers,
         ze_recall_pct=(100.0 * ze_recalled / ze_true) if ze_true > 0 else 100.0,
         n_ze_true=ze_true,
     )
 
 
+def _fit_summary(
+    source: str,
+    delay_mode: str,
+    offsets_m: np.ndarray,
+    picks_s: np.ndarray,
+    valid_mask: np.ndarray,
+    trigger_delay_s: float | None,
+) -> RefractionModelSummary:
+    ref = fit_refraction_model(
+        offsets_m,
+        picks_s,
+        wave_type="P",
+        valid_mask=valid_mask,
+        config=RefractionConfig(trigger_delay_s=trigger_delay_s),
+    )
+    return RefractionModelSummary(
+        source=source,
+        delay_mode=delay_mode,
+        layer_velocities_m_s=tuple(round(layer.velocity_m_s, 1) for layer in ref.layers),
+        layer_thicknesses_m=tuple(
+            round(layer.thickness_m, 2) for layer in ref.layers if layer.thickness_m is not None
+        ),
+        rmse_ms=round(float(ref.rmse_ms), 2),
+    )
+
+
 def run_real_field_benchmark(
     *,
-    field_path: Path = REFRAPY_EX2_PATH,
-    model_path: Path = DEFAULT_MODEL_PATH,
+    sgt_path: Path = REFRAPY_EX2_SGT_PATH,
+    model_path: Path | None = None,
 ) -> RealFieldReport:
-    """Evaluate Causal STA/LTA, AIC, LightGBM, and Hybrid+Physics vs MIT Refrapy GT picks."""
-    gather = read_seismic_file(field_path)
-    gt_s = np.asarray(REFRAPY_EX2_GT_MS, dtype=np.float64) / 1000.0
+    """Evaluate all 6 pickers + 1D velocity models on MIT Refrapy Ex2 shot1 & shot10 vs SGT GT."""
+    p_model = resolve_model_path(model_path, wave_type="P")
+    sensor_x_by_id, picks_by_shot = parse_sgt_picks(sgt_path)
+
+    shot_specs: tuple[tuple[str, Path, int], ...] = (
+        ("Shot 1 (End-On)", REFRAPY_EX2_SHOT1_PATH, 1),
+        ("Shot 10 (Split-Spread)", REFRAPY_EX2_SHOT10_PATH, 54),
+    )
+
     prep_cfg = PreprocessingConfig(notch_freq_hz=50.0, zero_phase=False)
     sta_cfg = STALTAConfig.for_wave_type("P")
     aic_cfg = AICConfig()
-    ml_picker = LightGBMFirstBreakPicker(MLPickerConfig(model_path=model_path))
+    phys_cfg = PhysicsFilterConfig.for_wave_type("P")
+    ml_picker = LightGBMFirstBreakPicker(MLPickerConfig(model_path=p_model, wave_type="P"))
     ens_cfg = EnsembleConfig(
         prep_config=prep_cfg,
         sta_lta_config=sta_cfg,
         aic_config=aic_cfg,
-        ml_config=MLPickerConfig(model_path=model_path),
+        ml_config=MLPickerConfig(model_path=p_model, wave_type="P"),
+        physics_config=phys_cfg,
         wave_type="P",
     )
 
-    prep_c, prep_z = preprocess_dual_phase(gather, prep_cfg)
-    qc_mask = prep_c.qc.valid_mask
-    sta_res = pick_gather_sta_lta(prep_c.gather, config=sta_cfg, valid_mask=qc_mask)
-    aic_res = pick_gather_aic(prep_c.gather, config=aic_cfg, valid_mask=qc_mask)
-    ml_res = ml_picker.pick_gather(
-        gather,
-        prep_causal=prep_c,
-        prep_zero_phase=prep_z,
-        valid_mask=qc_mask,
-    )
-    ens_res = pick_gather_ensemble(gather, config=ens_cfg, ml_picker=ml_picker)
+    shot_reports: list[RealFieldShotReport] = []
+    combined_errs: dict[str, list[float]] = {m: [] for m in METHODS}
+    combined_gt_count = 0
 
-    errs: dict[str, list[float]] = {m: [] for m in METHODS}
-    for i in range(gather.n_traces):
-        truth_s = float(gt_s[i])
-        for name, ok, pred_t in (
-            ("STA/LTA", sta_res.valid_mask[i], sta_res.pick_times_s[i]),
-            ("AIC", aic_res.valid_mask[i], aic_res.pick_times_s[i]),
-            ("LightGBM", ml_res.picks.valid_mask[i], ml_res.picks.pick_times_s[i]),
-            ("Hybrid+Physics", ens_res.valid_mask[i], ens_res.pick_times_s[i]),
-        ):
-            if bool(ok) and np.isfinite(pred_t):
-                errs[name].append((float(pred_t) - truth_s) * 1000.0)
+    for shot_name, field_path, shot_id in shot_specs:
+        gather = read_seismic_file(field_path)
+        shot_x = sensor_x_by_id[shot_id]
+        raw_shot_picks = picks_by_shot[shot_id]
 
-    picker_rows = [
-        _evaluate_errors("Real-Field (Refrapy Ex2)", m, errs[m], gather.n_traces)
+        # Align SGT geophone picks to SEG-2 trace indices via absolute offset
+        gt_times_s = np.full(gather.n_traces, np.nan, dtype=np.float64)
+        gt_mask = np.zeros(gather.n_traces, dtype=np.bool_)
+        for geo_id, pick_s in raw_shot_picks.items():
+            expected_offset = abs(sensor_x_by_id[geo_id] - shot_x)
+            diffs = np.abs(gather.offsets_m - expected_offset)
+            tr_idx = int(np.argmin(diffs))
+            if diffs[tr_idx] <= 0.25 and not gt_mask[tr_idx]:
+                gt_times_s[tr_idx] = pick_s
+                gt_mask[tr_idx] = True
+
+        n_gt = int(np.sum(gt_mask))
+        combined_gt_count += n_gt
+
+        prep_c, prep_z = preprocess_dual_phase(gather, prep_cfg)
+        qc_mask = prep_c.qc.valid_mask
+        sta_res = pick_gather_sta_lta(prep_c.gather, config=sta_cfg, valid_mask=qc_mask)
+        aic_res = pick_gather_aic(prep_c.gather, config=aic_cfg, valid_mask=qc_mask)
+        sta_phys = filter_picks_physics(
+            gather.offsets_m,
+            sta_res.pick_times_s,
+            scores=sta_res.scores,
+            valid_mask=qc_mask,
+            config=phys_cfg,
+        )
+        aic_phys = filter_picks_physics(
+            gather.offsets_m,
+            aic_res.pick_times_s,
+            scores=aic_res.scores,
+            valid_mask=qc_mask,
+            config=phys_cfg,
+        )
+        ml_res = ml_picker.pick_gather(
+            gather,
+            prep_causal=prep_c,
+            prep_zero_phase=prep_z,
+            valid_mask=qc_mask,
+        )
+        ens_res = pick_gather_ensemble(gather, config=ens_cfg, ml_picker=ml_picker)
+
+        shot_errs: dict[str, list[float]] = {m: [] for m in METHODS}
+        for i in range(gather.n_traces):
+            if not gt_mask[i]:
+                continue
+            truth_s = float(gt_times_s[i])
+            preds = (
+                ("STA/LTA", sta_res.valid_mask[i], sta_res.pick_times_s[i]),
+                (
+                    "STA/LTA+Physics",
+                    bool(qc_mask[i]) and np.isfinite(sta_phys.filtered_times_s[i]),
+                    sta_phys.filtered_times_s[i],
+                ),
+                ("AIC", aic_res.valid_mask[i], aic_res.pick_times_s[i]),
+                (
+                    "AIC+Physics",
+                    bool(qc_mask[i]) and np.isfinite(aic_phys.filtered_times_s[i]),
+                    aic_phys.filtered_times_s[i],
+                ),
+                ("LightGBM", ml_res.picks.valid_mask[i], ml_res.picks.pick_times_s[i]),
+                ("Hybrid+Physics", ens_res.valid_mask[i], ens_res.pick_times_s[i]),
+            )
+            for name, ok, pred_t in preds:
+                if bool(ok) and np.isfinite(pred_t):
+                    err_ms = (float(pred_t) - truth_s) * 1000.0
+                    shot_errs[name].append(err_ms)
+                    combined_errs[name].append(err_ms)
+
+        picker_rows = [
+            _evaluate_errors(shot_name, m, shot_errs[m], n_gt) for m in METHODS
+        ]
+        aic_phys_valid = qc_mask & np.isfinite(aic_phys.filtered_times_s)
+
+        models: list[RefractionModelSummary] = []
+        for delay_label, delay_val in (("t0=0", 0.0), ("t0=auto", None)):
+            models.append(
+                _fit_summary(
+                    "Human GT", delay_label, gather.offsets_m, gt_times_s, gt_mask, delay_val
+                )
+            )
+            models.append(
+                _fit_summary(
+                    "AIC+Physics",
+                    delay_label,
+                    gather.offsets_m,
+                    aic_phys.filtered_times_s,
+                    aic_phys_valid,
+                    delay_val,
+                )
+            )
+            models.append(
+                _fit_summary(
+                    "Hybrid+Physics",
+                    delay_label,
+                    gather.offsets_m,
+                    ens_res.pick_times_s,
+                    ens_res.valid_mask,
+                    delay_val,
+                )
+            )
+
+        shot_reports.append(
+            RealFieldShotReport(
+                shot_name=shot_name,
+                file_path=str(field_path),
+                sgt_shot_id=shot_id,
+                n_traces=gather.n_traces,
+                n_gt_picks=n_gt,
+                picker_rows=picker_rows,
+                refraction_models=models,
+            )
+        )
+
+    combined_rows = [
+        _evaluate_errors("Combined (Ex2 Shot1+10)", m, combined_errs[m], combined_gt_count)
         for m in METHODS
     ]
-    ref = fit_refraction_model(
-        gather.offsets_m,
-        ens_res.pick_times_s,
-        wave_type="P",
-        valid_mask=ens_res.valid_mask,
-    )
-    return RealFieldReport(
-        file_path=str(field_path),
-        n_traces=gather.n_traces,
-        picker_rows=picker_rows,
-        layer_velocities_m_s=tuple(round(layer.velocity_m_s, 1) for layer in ref.layers),
-        refraction_rmse_ms=round(float(ref.rmse_ms), 2),
-    )
+    return RealFieldReport(shots=shot_reports, combined_picker_rows=combined_rows)
 
 
 def run_sample_consistency_check(
     sample_path: Path = SAMPLE_SEGY_PATH,
-    model_path: Path = DEFAULT_MODEL_PATH,
+    model_path: Path | None = None,
 ) -> SampleConsistencyReport:
     """Run end-to-end Hybrid+Physics consistency check on bundled sample SEG-Y file."""
+    p_model = resolve_model_path(model_path, wave_type="P")
     gather = read_seismic_file(sample_path)
-    picker = LightGBMFirstBreakPicker(MLPickerConfig(model_path=model_path))
+    picker = LightGBMFirstBreakPicker(MLPickerConfig(model_path=p_model, wave_type="P"))
     res = pick_gather_ensemble(gather, ml_picker=picker)
 
     valid_idx = np.flatnonzero(res.valid_mask)
@@ -733,10 +1033,36 @@ def run_sample_consistency_check(
     )
 
 
+def _run_extra_field_dir(extra_dir: Path, p_model: Path) -> list[str]:
+    """Run non-GT sanity check on optional external field records in a local directory."""
+    if not extra_dir.exists() or not extra_dir.is_dir():
+        return [f"- Extra field dir not found: `{extra_dir}`"]
+    files = sorted(
+        p for p in extra_dir.iterdir() if p.suffix.lower() in {".dat", ".sgy", ".segy", ".sg2"}
+    )
+    if not files:
+        return [f"- No seismic files found in `{extra_dir}`"]
+
+    picker = LightGBMFirstBreakPicker(MLPickerConfig(model_path=p_model, wave_type="P"))
+    lines: list[str] = []
+    for path in files:
+        gather = read_seismic_file(path)
+        res = pick_gather_ensemble(gather, ml_picker=picker)
+        ref = fit_refraction_model(
+            gather.offsets_m, res.pick_times_s, wave_type="P", valid_mask=res.valid_mask
+        )
+        vels = [round(layer.velocity_m_s, 1) for layer in ref.layers]
+        lines.append(
+            f"- `{path.name}`: traces={gather.n_traces}, picked={res.n_picked}, "
+            f"1D_vels={vels} m/s, fit_RMSE={ref.rmse_ms:.2f} ms"
+        )
+    return lines
+
+
 def format_markdown_table(rows: list[BenchmarkRow]) -> str:
     """Format SNR benchmark rows as a GitHub-flavored Markdown table."""
     header = (
-        "| SNR Bucket | Method | Traces | MAE (ms) | RMSE (ms) "
+        "| Suite / Bucket | Method | Traces | MAE (ms) | RMSE (ms) "
         "| Within ±2 ms (%) | Pick Rate (%) |"
     )
     lines = [
@@ -769,10 +1095,27 @@ def format_filter_comparison_table(rows: list[FilterComparisonRow]) -> str:
     return "\n".join(lines)
 
 
+def format_refraction_models_table(models: list[RefractionModelSummary]) -> str:
+    """Format side-by-side 1D refraction model comparisons as Markdown."""
+    header = (
+        "| Delay Mode | Source | Velocities (m/s) | Thicknesses (m) | Fit RMSE (ms) |"
+    )
+    lines = [
+        header,
+        "| :--- | :--- | :--- | :--- | ---: |",
+    ]
+    for m in models:
+        lines.append(
+            f"| {m.delay_mode} | {m.source} | {list(m.layer_velocities_m_s)} | "
+            f"{list(m.layer_thicknesses_m)} | {m.rmse_ms:.2f} |"
+        )
+    return "\n".join(lines)
+
+
 def main() -> None:
-    """CLI entrypoint for reproducible Phase 3 benchmark & sample consistency verification."""
+    """CLI entrypoint for reproducible StrataScan v0.2.0 benchmark verification."""
     parser = argparse.ArgumentParser(
-        description="Benchmark STA/LTA, AIC, LightGBM, and Hybrid+Physics across SNR buckets."
+        description="Benchmark STA/LTA, AIC, +Physics ablations, LightGBM, and Hybrid+Physics."
     )
     parser.add_argument(
         "--gathers-per-bucket",
@@ -784,18 +1127,30 @@ def main() -> None:
         "--seed",
         type=int,
         default=42,
-        help="Master random seed for held-out test reproduction (default: 42).",
+        help="Master random seed for Suite 1 reproduction (default: 42).",
     )
     parser.add_argument(
-        "--model-path",
+        "--p-model-path",
         type=Path,
-        default=DEFAULT_MODEL_PATH,
-        help="Path to trained LightGBM model text file.",
+        default=None,
+        help="Optional override path for trained P-wave LightGBM model.",
+    )
+    parser.add_argument(
+        "--sh-model-path",
+        type=Path,
+        default=None,
+        help="Optional override path for trained SH-wave LightGBM model.",
     )
     parser.add_argument(
         "--real-field",
         action="store_true",
-        help="Also benchmark against bundled MIT Refrapy `refrapy_ex2_shot1.dat` GT picks.",
+        help="Also benchmark against bundled MIT Refrapy Ex2 Shot 1 & Shot 10 SGT GT picks.",
+    )
+    parser.add_argument(
+        "--extra-field-dir",
+        type=Path,
+        default=None,
+        help="Optional local directory of unbundled field files (e.g. data/raw/real_field).",
     )
     parser.add_argument(
         "--json-out",
@@ -806,40 +1161,58 @@ def main() -> None:
     args = parser.parse_args()
 
     configure_logging(level="WARNING", log_format="console")
+    p_model = resolve_model_path(args.p_model_path, wave_type="P")
+    sh_model = resolve_model_path(args.sh_model_path, wave_type="SH")
+
     rows, filter_rows = run_benchmark(
         gathers_per_bucket=args.gathers_per_bucket,
         seed=args.seed,
-        model_path=args.model_path,
+        model_path=p_model,
     )
     gr_rows = run_ground_roll_benchmark(
         n_gathers=args.gathers_per_bucket,
-        model_path=args.model_path,
+        model_path=p_model,
     )
-    sh_report = run_sh_ze_benchmark(model_path=args.model_path)
-    sample_report = run_sample_consistency_check(model_path=args.model_path)
+    sh_report = run_sh_ze_benchmark(model_path=sh_model)
+    sample_report = run_sample_consistency_check(model_path=p_model)
     real_field_report = (
-        run_real_field_benchmark(model_path=args.model_path) if args.real_field else None
+        run_real_field_benchmark(model_path=p_model) if args.real_field else None
+    )
+    extra_lines = (
+        _run_extra_field_dir(args.extra_field_dir, p_model)
+        if args.extra_field_dir is not None
+        else []
     )
 
     print(
-        f"\nStrataScan v0.2 Fair Benchmark "
+        f"\nStrataScan v0.2.0 Fair Benchmark "
         f"(gathers/bucket={args.gathers_per_bucket}, test_seed={args.seed}, "
-        f"model={args.model_path.name})\n"
+        f"p_model={p_model.name}, sh_model={sh_model.name})\n"
     )
-    print("### 1. Suite 1 (seed=42): Fair P-Wave Comparison (Causal Filters vs Dual-Phase ML)\n")
+    print("### 1. Suite 1 (seed=42): Fair P-Wave 6-Method Comparison\n")
     print(format_markdown_table(rows))
     print(
         "\n### 2. Causal (`zero_phase=False`) vs Zero-Phase (`zero_phase=True`) Filter Ablation\n"
     )
     print(format_filter_comparison_table(filter_rows))
-    print("\n### 3. Suite 2 (seed=43): P-Wave with 8-16x Rayleigh Ground Roll\n")
+    print("\n### 3. Suite 2 (seed=43): P-Wave with 8-16x Rayleigh Ground Roll + Coda\n")
     print(format_markdown_table(gr_rows))
-    print("\n### 4. Suite 3 (seed=44): SH Shear-Wave & TBDY 2018 ZE Verification\n")
+    print("\n### 4. Suite 3 (seed=44): Hardened SH Shear-Wave & TBDY 2018 Verification\n")
     print(format_markdown_table(sh_report.picker_rows))
     print(
-        f"\n- SH Gathers: {sh_report.n_gathers} (ZE true count: {sh_report.n_ze_true}) | "
-        f"Vs30 MAE: {sh_report.vs30_mae_m_s:.1f} m/s | "
-        f"Soil Class Accuracy: {sh_report.soil_class_accuracy_pct:.1f}% | "
+        f"\n- SH Gathers: {sh_report.n_gathers} "
+        f"({sh_report.n_two_layer} 2L + {sh_report.n_three_layer} 3L; "
+        f"ZE true={sh_report.n_ze_true})"
+        f"\n- Overall Vs30 MAE: {sh_report.vs30_mae_m_s:.1f} m/s "
+        f"(max={sh_report.vs30_max_err_m_s:.1f} m/s, "
+        f"mean_extrap={sh_report.mean_extrapolated_pct:.1f}%)"
+        f"\n- 2-Layer Subset: MAE={sh_report.two_layer_vs30_mae_m_s:.1f} m/s, "
+        f"max={sh_report.two_layer_max_err_m_s:.1f} m/s, "
+        f"mean_extrap={sh_report.two_layer_extrapolated_pct:.1f}%"
+        f"\n- 3-Layer Subset: MAE={sh_report.three_layer_vs30_mae_m_s:.1f} m/s, "
+        f"max={sh_report.three_layer_max_err_m_s:.1f} m/s, "
+        f"mean_extrap={sh_report.three_layer_extrapolated_pct:.1f}%"
+        f"\n- Soil Class Accuracy: {sh_report.soil_class_accuracy_pct:.1f}% | "
         f"ZE Recall: {sh_report.ze_recall_pct:.1f}%"
     )
     print("\n### 5. Sample SEG-Y Consistency Check (`data/sample/sample_refraction_24ch.sgy`)\n")
@@ -859,13 +1232,24 @@ def main() -> None:
     )
     if real_field_report is not None:
         print(
-            "### 6. Real-Field Evaluation (`data/sample/refrapy_ex2_shot1.dat` vs MIT Refrapy GT)\n"
+            "### 6. Real-Field Evaluation (`refrapy_ex2_shot1.dat` & `shot10.dat` vs MIT SGT GT)\n"
         )
-        print(format_markdown_table(real_field_report.picker_rows))
-        print(
-            f"\n- 1D Refraction Velocities (m/s): {list(real_field_report.layer_velocities_m_s)} | "
-            f"Fit RMSE: {real_field_report.refraction_rmse_ms:.2f} ms\n"
-        )
+        print("#### Combined Multi-Shot Summary (45 GT Traces)\n")
+        print(format_markdown_table(real_field_report.combined_picker_rows))
+        for shot in real_field_report.shots:
+            print(
+                f"\n#### {shot.shot_name} (`{Path(shot.file_path).name}`, "
+                f"GT={shot.n_gt_picks}/{shot.n_traces})\n"
+            )
+            print(format_markdown_table(shot.picker_rows))
+            print("\n" + format_refraction_models_table(shot.refraction_models))
+        print()
+
+    if extra_lines:
+        print("### 7. Extra Local Field Records\n")
+        for line in extra_lines:
+            print(line)
+        print()
 
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)

@@ -1,36 +1,72 @@
 # syntax=docker/dockerfile:1
+
+# ── Stage 1: Dependency & Wheel Builder ───────────────────────────────────────
+FROM python:3.11-slim AS builder
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /build
+
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+# Install dependencies first for optimal Docker layer caching across source edits
+COPY pyproject.toml ./
+RUN pip install --no-cache-dir --upgrade pip hatchling \
+    && python - <<'PY' > /tmp/requirements.txt
+import tomllib
+
+with open("pyproject.toml", "rb") as f:
+    data = tomllib.load(f)
+
+deps = list(data["project"]["dependencies"])
+opt = data["project"].get("optional-dependencies", {})
+for extra in ("ml", "api", "viz", "ui"):
+    deps.extend(opt.get(extra, []))
+print("\n".join(deps))
+PY
+RUN pip install --no-cache-dir -r /tmp/requirements.txt && rm -f /tmp/requirements.txt
+
+COPY README.md LICENSE ./
+COPY src/ ./src/
+COPY models/ ./models/
+COPY data/sample/ ./data/sample/
+
+RUN pip install --no-cache-dir --no-build-isolation --no-deps .
+
+# ── Stage 2: Minimal Non-Root Runtime ─────────────────────────────────────────
 FROM python:3.11-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1 \
-    MPLCONFIGDIR=/tmp/matplotlib
+    MPLCONFIGDIR=/tmp/matplotlib \
+    PATH="/opt/venv/bin:$PATH"
 
 WORKDIR /app
 
 # libgomp1 is required by LightGBM's OpenMP runtime on Linux containers
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libgomp1 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --shell /bin/bash stratascan
 
-# Create non-root user for secure container runtime
-RUN useradd --create-home --shell /bin/bash stratascan
+COPY --from=builder /opt/venv /opt/venv
+COPY --chown=stratascan:stratascan pyproject.toml README.md LICENSE ./
+COPY --chown=stratascan:stratascan src/ ./src/
+COPY --chown=stratascan:stratascan models/ ./models/
+COPY --chown=stratascan:stratascan data/sample/ ./data/sample/
+COPY --chown=stratascan:stratascan .streamlit/ ./.streamlit/
+COPY --chown=stratascan:stratascan scripts/ ./scripts/
 
-# Copy package metadata and project assets
-COPY pyproject.toml README.md LICENSE ./
-COPY src/ ./src/
-COPY models/ ./models/
-COPY data/sample/ ./data/sample/
-COPY .streamlit/ ./.streamlit/
-COPY scripts/ ./scripts/
-
-RUN pip install --upgrade pip \
-    && pip install --no-cache-dir ".[ml,api,viz,ui]" \
-    && chmod +x /app/scripts/start_demo.sh \
-    && chown -R stratascan:stratascan /app
+RUN chmod +x /app/scripts/start_demo.sh
 
 USER stratascan
 
 EXPOSE 8000 8501 7860
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD python -c "import json, urllib.request; p = json.loads(urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).read()); assert p.get('model_loaded') is True"
 
 CMD ["uvicorn", "stratascan.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
