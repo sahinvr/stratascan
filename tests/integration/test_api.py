@@ -510,3 +510,38 @@ def test_pdf_trust_boundary_and_png_dos_guards(client: TestClient) -> None:
         json={"site_id": "HUGE", "seismogram_png_b64": huge_b64},
     )
     assert resp_huge.status_code == 400
+
+
+def test_pick_endpoint_supports_sh_wave_type(client: TestClient) -> None:
+    """POST /api/v1/pick must accept wave_type='SH' and honor SH physics bounds."""
+    resp = client.post(
+        "/api/v1/pick",
+        json={
+            "source": "synthetic",
+            "wave_type": "SH",
+            "synthetic": {
+                "n_traces": 16,
+                "snr_db": 14.0,
+                "record_length_s": 0.50,
+                "dominant_freq_hz": 25.0,
+                "velocities_m_s": [110.0, 220.0],
+                "thicknesses_m": [6.0],
+                "dead_trace_indices": [],
+                "seed": 713,
+            },
+            "filters": {
+                "bandpass_low_hz": 8.0,
+                "bandpass_high_hz": 120.0,
+                "zero_phase": False,
+            },
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["n_traces"] == 16
+    valid_picks = [p["final_pick_ms"] for p in body["picks"] if p["final_pick_ms"] is not None]
+    assert len(valid_picks) >= 12
+    offsets = np.asarray(body["offsets_m"], dtype=np.float64)
+    # 110 -> 220 m/s SH arrival at far offset 32m (~145+ ms)
+    assert float(valid_picks[-1]) > 140.0
+    assert float(offsets[-1]) == pytest.approx(32.0)

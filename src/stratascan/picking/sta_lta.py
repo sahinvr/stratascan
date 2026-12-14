@@ -17,6 +17,7 @@ from stratascan.picking.base import PickResult
 
 CharacteristicFunctionMode = Literal["energy", "abs", "allen"]
 PickSelectionMode = Literal["first_peak", "max_ratio"]
+WaveType = Literal["P", "SH"]
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,15 @@ class STALTAConfig:
             t_start, t_end = self.search_window_s
             if t_start < 0.0 or t_end <= t_start:
                 raise ValueError(f"Invalid search_window_s: {self.search_window_s}.")
+
+    @classmethod
+    def for_wave_type(cls, wave_type: WaveType) -> STALTAConfig:
+        """Return calibrated STA/LTA defaults for P-wave vs lower-frequency SH-wave gathers."""
+        if wave_type == "SH":
+            return cls(sta_window_s=0.020, lta_window_s=0.080, trigger_threshold=6.0)
+        if wave_type == "P":
+            return cls()
+        raise ValueError(f"Unsupported wave_type '{wave_type}'. Expected 'P' or 'SH'.")
 
 
 def compute_characteristic_function(

@@ -379,7 +379,7 @@ async def pick_first_breaks(request: Request) -> PickResponse:
     ens_res = await run_in_threadpool(
         pick_gather_ensemble,
         gather,
-        config=EnsembleConfig(prep_config=prep_cfg),
+        config=EnsembleConfig(prep_config=prep_cfg, wave_type=opts.wave_type),
         ml_picker=picker,
         muted_indices=muted_set,
         manual_overrides_s=manual_overrides_s,

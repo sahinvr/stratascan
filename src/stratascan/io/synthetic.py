@@ -67,6 +67,7 @@ class SyntheticConfig:
     layer_model: LayerModel = field(default_factory=LayerModel)
     wavelet_type: WaveletType = "ricker"
     dominant_freq_hz: float = 60.0
+    polarity: Literal[1, -1] = 1
 
     # Target SNR in dB: fixed float or (min_db, max_db) range (SPEC 5.4: 2-25 dB)
     snr_db: float | tuple[float, float] = (2.0, 25.0)
@@ -119,6 +120,8 @@ class SyntheticConfig:
             raise ValueError("corrupted_trace_probability must be in [0, 1].")
         if self.trigger_delay_s < 0.0:
             raise ValueError("trigger_delay_s must be >= 0.")
+        if self.polarity not in (1, -1):
+            raise ValueError("polarity must be 1 or -1.")
 
 
 @dataclass(frozen=True)
@@ -368,7 +371,7 @@ def generate_synthetic_gather(config: SyntheticConfig | None = None) -> Syntheti
         wavelet_type=cfg.wavelet_type,
         dominant_freq_hz=cfg.dominant_freq_hz,
         dt_s=dt_s,
-    )
+    ) * float(cfg.polarity)
     attenuation = _compute_attenuation_factors(
         offsets_m=offsets_m,
         apply_attenuation=cfg.apply_far_offset_attenuation,

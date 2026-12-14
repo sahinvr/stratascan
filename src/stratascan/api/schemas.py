@@ -117,6 +117,7 @@ class PickRequest(BaseModel):
 
     source: DataSourceMode = "sample"
     sample_name: SampleDatasetName = "sample_refraction_24ch"
+    wave_type: WaveType = "P"
     synthetic: SyntheticPresetParams = Field(default_factory=SyntheticPresetParams)
     filters: FilterParams = Field(default_factory=FilterParams)
     manual_overrides_ms: dict[int, float] = Field(default_factory=dict)
@@ -173,6 +174,7 @@ class SpectrumRequest(BaseModel):
 
     source: DataSourceMode = "sample"
     sample_name: SampleDatasetName = "sample_refraction_24ch"
+    wave_type: WaveType = "P"
     synthetic: SyntheticPresetParams = Field(default_factory=SyntheticPresetParams)
     filters: FilterParams = Field(default_factory=FilterParams)
     trace_index: int = Field(default=0, ge=0)

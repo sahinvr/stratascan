@@ -14,12 +14,14 @@ from pathlib import Path
 import lightgbm as lgb
 import numpy as np
 from numpy.typing import NDArray
+from scipy import ndimage
 
 from stratascan.io.reader import SeismicGather
 from stratascan.io.synthetic import (
     LayerModel,
     SyntheticConfig,
     WaveletType,
+    compute_refraction_first_breaks,
     generate_synthetic_gather,
 )
 from stratascan.logging import get_logger
@@ -81,7 +83,7 @@ def resolve_model_path(
     return DEFAULT_MODEL_PATH
 
 # Reserved benchmark seed range to guard against accidental train/test leakage
-RESERVED_BENCHMARK_SEEDS: frozenset[int] = frozenset({42})
+RESERVED_BENCHMARK_SEEDS: frozenset[int] = frozenset({42, 43, 44})
 
 
 @dataclass(frozen=True)
@@ -110,16 +112,16 @@ class TrainingConfig:
 
     train_seed: int = 100
     val_seed: int = 200
-    n_train_gathers: int = 90
-    n_val_gathers: int = 24
+    n_train_gathers: int = 120
+    n_val_gathers: int = 30
     n_traces_per_gather: int = 24
     snr_range_db: tuple[float, float] = (1.5, 25.0)
-    num_boost_round: int = 220
+    num_boost_round: int = 600
     learning_rate: float = 0.05
     num_leaves: int = 31
     max_depth: int = 6
     min_data_in_leaf: int = 40
-    early_stopping_rounds: int = 25
+    early_stopping_rounds: int = 35
     output_model_path: Path = DEFAULT_MODEL_PATH
 
     def __post_init__(self) -> None:
@@ -173,11 +175,13 @@ def _select_first_onset_idx(
 
 
 def _smooth_probabilities(probs: NDArray[np.float64], sigma_samples: float) -> NDArray[np.float64]:
-    """Apply a tiny symmetric kernel to suppress 1-sample probability jitter."""
+    """Apply 1D Gaussian smoothing to suppress sample-level probability jitter."""
     if sigma_samples <= 0.0 or probs.size < 3:
         return probs.copy()
-    kernel = np.array([0.2, 0.6, 0.2], dtype=np.float64)
-    return np.convolve(probs, kernel, mode="same")
+    return np.asarray(
+        ndimage.gaussian_filter1d(probs, sigma=float(sigma_samples), mode="nearest"),
+        dtype=np.float64,
+    )
 
 
 def _sample_trace_training_points(
@@ -211,8 +215,18 @@ def _sample_trace_training_points(
             labels.append(1.0)
             weights.append(2.0)
 
-    # Hard precursor negatives right before onset (-12 ms to -1.5 ms) to reject ringing
+    # Hard pre-arrival noise-peak negatives strictly before precursor window [0, pre_far)
     pre_far = max(0, true_idx - int(round(0.012 * sampling_rate_hz)))
+    if pre_far > 8:
+        pre_score = features[:pre_far, 1] + features[:pre_far, 4]  # c_stalta_med + zp_stalta_med
+        n_hard_pre = min(3, pre_far)
+        top_pre = np.argsort(pre_score)[-n_hard_pre:]
+        for idx in top_pre:
+            indices.append(int(idx))
+            labels.append(0.0)
+            weights.append(1.0)
+
+    # Hard precursor negatives right before onset (-12 ms to -1.5 ms) to reject ringing
     pre_near = max(0, true_idx - max(int(round(0.0015 * sampling_rate_hz)), 3))
     if pre_near > pre_far:
         pre_pool = np.arange(pre_far, pre_near, dtype=np.int64)
@@ -288,40 +302,80 @@ def _generate_split_dataset(
 
     for g_idx in range(n_gathers):
         wavelet = wavelets[g_idx % len(wavelets)]
-        v1 = float(rng.uniform(300.0, 620.0))
-        v2 = float(rng.uniform(max(v1 + 350.0, 900.0), 1700.0))
-        v3 = float(rng.uniform(max(v2 + 500.0, 2000.0), 3500.0))
-        h1 = float(rng.uniform(2.5, 6.5))
-        h2 = float(rng.uniform(6.0, 14.0))
-        dom_freq = float(rng.uniform(42.0, 95.0))
+        # Mix ~60% P-wave (including ground-roll) and ~40% SH-wave (slow soft-soil + polarity flips)
+        is_sh = (g_idx % 5) in (2, 4)
+        n_layers = (g_idx % 3) + 1
+
+        if is_sh:
+            v1 = float(rng.uniform(75.0, 280.0))
+            v2 = float(rng.uniform(max(v1 * 1.35, 180.0), 650.0))
+            v3 = float(rng.uniform(max(v2 * 1.35, 450.0), 1600.0))
+            h1 = float(rng.uniform(2.5, 8.0))
+            h2 = float(rng.uniform(5.0, 14.0))
+            dom_freq = float(rng.uniform(15.0, 50.0))
+            fs_hz = float((500.0, 1000.0, 2000.0)[g_idx % 3])
+            spacing_m = float(rng.uniform(1.0, 2.5))
+            near_offset = float(rng.uniform(1.0, 2.5))
+            trigger_delay = float(rng.uniform(0.0, 0.025))
+            polarity: int = -1 if (g_idx % 2 == 0) else 1
+            use_ground_roll = False
+            gr_vel = 150.0
+            gr_freq = 18.0
+            gr_ratio = 0.0
+            prep_cfg = PreprocessingConfig(bandpass_low_hz=8.0, bandpass_high_hz=120.0)
+        else:
+            v1 = float(rng.uniform(250.0, 620.0))
+            v2 = float(rng.uniform(max(v1 + 350.0, 900.0), 1700.0))
+            v3 = float(rng.uniform(max(v2 + 500.0, 2000.0), 3500.0))
+            h1 = float(rng.uniform(2.5, 6.5))
+            h2 = float(rng.uniform(6.0, 14.0))
+            dom_freq = float(rng.uniform(40.0, 100.0))
+            use_ground_roll = bool(g_idx % 2 == 1)
+            fs_choices = (500.0, 1000.0, 2000.0, 4000.0)
+            fs_hz = float(fs_choices[g_idx % len(fs_choices)])
+            spacing_m = (
+                float(rng.uniform(2.0, 5.0)) if use_ground_roll else float(rng.uniform(1.5, 2.5))
+            )
+            near_offset = float(rng.uniform(1.5, 3.0))
+            trigger_delay = (
+                float(rng.uniform(0.0, 0.018))
+                if use_ground_roll
+                else float(rng.uniform(0.012, 0.025))
+            )
+            polarity = -1 if (g_idx % 10 == 0) else 1
+            gr_vel = float(rng.uniform(140.0, 260.0))
+            gr_freq = float(rng.uniform(14.0, 32.0))
+            gr_ratio = float(rng.uniform(4.0, 16.0))
+            prep_cfg = prep_base_cfg
+
+        if n_layers == 1:
+            layer_model = LayerModel(velocities_m_s=(v1,), thicknesses_m=())
+        elif n_layers == 2:
+            layer_model = LayerModel(velocities_m_s=(v1, v2), thicknesses_m=(h1,))
+        else:
+            layer_model = LayerModel(velocities_m_s=(v1, v2, v3), thicknesses_m=(h1, h2))
+
+        offsets_preview = near_offset + np.arange(n_traces, dtype=np.float64) * spacing_m
+        fb_preview, _ = compute_refraction_first_breaks(
+            offsets_preview, layer_model, trigger_delay_s=trigger_delay
+        )
+        min_len = 0.50 if (is_sh or use_ground_roll) else 0.25
+        rec_len_s = max(min_len, min(1.50, float(np.max(fb_preview)) / 0.78))
+
         hum_ratio = float(rng.uniform(0.0, 0.25))
         use_attenuation = bool(g_idx % 5 != 0)
-        # 50% of training gathers include realistic dispersive surface-wave ground roll
-        # and varied sampling rates (1000/2000/4000 Hz) + early near-offset trigger delays.
-        use_ground_roll = bool(g_idx % 2 == 1)
-        fs_choices = (1000.0, 2000.0, 4000.0)
-        fs_hz = float(fs_choices[g_idx % len(fs_choices)]) if use_ground_roll else 2000.0
-        trigger_delay = (
-            float(rng.uniform(0.0, 0.018)) if use_ground_roll else float(rng.uniform(0.012, 0.025))
-        )
-        spacing_m = (
-            float(rng.uniform(2.0, 5.0)) if use_ground_roll else float(rng.uniform(1.5, 2.5))
-        )
-        rec_len_s = 0.50 if use_ground_roll else 0.25
-        gr_vel = float(rng.uniform(140.0, 260.0))
-        gr_freq = float(rng.uniform(14.0, 32.0))
-        gr_ratio = float(rng.uniform(4.0, 16.0))
 
         syn = generate_synthetic_gather(
             SyntheticConfig(
                 n_traces=n_traces,
-                near_offset_m=float(rng.uniform(1.5, 3.0)),
+                near_offset_m=near_offset,
                 receiver_spacing_m=spacing_m,
                 sampling_rate_hz=fs_hz,
                 record_length_s=rec_len_s,
-                layer_model=LayerModel(velocities_m_s=(v1, v2, v3), thicknesses_m=(h1, h2)),
+                layer_model=layer_model,
                 wavelet_type=wavelet,
                 dominant_freq_hz=dom_freq,
+                polarity=1 if polarity >= 0 else -1,
                 snr_db=float(snr_targets[g_idx]),
                 add_mains_hum=hum_ratio > 0.02,
                 mains_freq_hz=50.0,
@@ -338,7 +392,7 @@ def _generate_split_dataset(
                 seed=int(split_seed * 1000 + g_idx + 1),
             )
         )
-        prep_c, prep_z = preprocess_dual_phase(syn.gather, prep_base_cfg)
+        prep_c, prep_z = preprocess_dual_phase(syn.gather, prep_cfg)
         faulty = set(syn.dead_trace_indices) | set(syn.corrupted_trace_indices)
 
         for i in range(syn.gather.n_traces):
@@ -513,9 +567,10 @@ class LightGBMFirstBreakPicker:
             )
         self._booster = lgb.Booster(model_file=str(model_path))
         model_features = tuple(self._booster.feature_name())
-        if len(model_features) != N_FEATURES:
+        if model_features != FEATURE_NAMES:
             raise ValueError(
-                f"Model expects {len(model_features)} features, code defines {N_FEATURES}."
+                "Model feature names/order do not match code FEATURE_NAMES: "
+                f"expected {FEATURE_NAMES}, got {model_features}."
             )
 
     def predict_trace_probabilities(

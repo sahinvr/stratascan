@@ -499,7 +499,15 @@ def main() -> None:
 
         st.divider()
         st.markdown(f"#### {t('sidebar_filters', lang)}")
-        bp_low, bp_high = st.slider(t("bandpass_label", lang), 5.0, 300.0, (15.0, 180.0), 5.0)
+        default_bp = (8.0, 120.0) if wave_type == "SH" else (15.0, 180.0)
+        bp_low, bp_high = st.slider(
+            t("bandpass_label", lang),
+            4.0,
+            300.0,
+            default_bp,
+            2.0,
+            key=f"bp_{source_signature}_{wave_type}",
+        )
         notch_labels = {
             "off": t("notch_off", lang),
             "50": t("notch_50", lang),
@@ -592,9 +600,9 @@ def main() -> None:
     muted: list[int] = sorted(set(st.session_state["muted_traces"]))
     has_hil_edits = bool(overrides or muted)
 
-    baseline_key = json.dumps([source_signature, filters_dict], sort_keys=True)
+    baseline_key = json.dumps([source_signature, wave_type, filters_dict], sort_keys=True)
     active_key = (
-        json.dumps([source_signature, filters_dict, overrides, muted], sort_keys=True)
+        json.dumps([source_signature, wave_type, filters_dict, overrides, muted], sort_keys=True)
         if has_hil_edits
         else baseline_key
     )
@@ -605,6 +613,7 @@ def main() -> None:
         if baseline_cached is None:
             base_req = {
                 **base_payload,
+                "wave_type": wave_type,
                 "filters": filters_dict,
                 "manual_overrides_ms": {},
                 "muted_traces": [],
@@ -625,6 +634,7 @@ def main() -> None:
             if active_cached is None:
                 act_req = {
                     **base_payload,
+                    "wave_type": wave_type,
                     "filters": filters_dict,
                     "manual_overrides_ms": {str(k): v for k, v in overrides.items()},
                     "muted_traces": muted,

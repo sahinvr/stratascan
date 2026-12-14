@@ -13,6 +13,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from stratascan.io.reader import SeismicGather
+from stratascan.modeling.refraction import WaveType
 from stratascan.picking.aic import AICConfig, pick_gather_aic, pick_trace_aic
 from stratascan.picking.base import PickResult
 from stratascan.picking.features import preprocess_dual_phase
@@ -37,10 +38,11 @@ class EnsembleConfig:
     """Configuration for the hybrid STA/LTA + AIC + LightGBM + physics ensemble picker."""
 
     prep_config: PreprocessingConfig = field(default_factory=PreprocessingConfig)
-    sta_lta_config: STALTAConfig = field(default_factory=STALTAConfig)
+    sta_lta_config: STALTAConfig | None = None
     aic_config: AICConfig = field(default_factory=AICConfig)
     ml_config: MLPickerConfig = field(default_factory=MLPickerConfig)
-    physics_config: PhysicsFilterConfig = field(default_factory=PhysicsFilterConfig)
+    wave_type: WaveType = "P"
+    physics_config: PhysicsFilterConfig | None = None
 
     agreement_tolerance_s: float = 0.0025
     guided_search_radius_s: float = 0.0060
@@ -194,7 +196,7 @@ def _fuse_single_trace_candidates(
             ((t_ml, s_ml), (t_aic, s_aic), (t_sta, s_sta)),
             key=lambda pair: pair[1],
         )
-        return best_t, max(0.20, best_s * 0.6), min_pair_ms, True
+        return best_t, min(0.22, max(0.15, best_s * 0.35)), min_pair_ms, True
 
     # Fallback when fewer than 3 methods returned finite picks
     candidates = [
@@ -216,6 +218,16 @@ def pick_gather_ensemble(
 ) -> EnsemblePickResult:
     """Run hybrid STA/LTA + AIC + LightGBM picking with real pre-filter HIL & physics filtering."""
     cfg = config if config is not None else EnsembleConfig()
+    sta_cfg = (
+        cfg.sta_lta_config
+        if cfg.sta_lta_config is not None
+        else STALTAConfig.for_wave_type(cfg.wave_type)
+    )
+    phys_cfg = (
+        cfg.physics_config
+        if cfg.physics_config is not None
+        else PhysicsFilterConfig.for_wave_type(cfg.wave_type)
+    )
     picker = ml_picker if ml_picker is not None else LightGBMFirstBreakPicker(cfg.ml_config)
 
     prep_causal, prep_zp = preprocess_dual_phase(gather, cfg.prep_config)
@@ -242,7 +254,7 @@ def pick_gather_ensemble(
         effective_valid[m_idx] = False
 
     sta_res = pick_gather_sta_lta(
-        prep_active.gather, config=cfg.sta_lta_config, valid_mask=effective_valid
+        prep_active.gather, config=sta_cfg, valid_mask=effective_valid
     )
     aic_res = pick_gather_aic(
         prep_active.gather, config=cfg.aic_config, valid_mask=effective_valid
@@ -293,7 +305,7 @@ def pick_gather_ensemble(
             scores=consensus_weights,
             valid_mask=effective_valid,
             pinned_mask=pinned_mask,
-            config=cfg.physics_config,
+            config=phys_cfg,
         )
     else:
         phys_pass1 = PhysicsFilterResult(
@@ -369,7 +381,7 @@ def pick_gather_ensemble(
             scores=refined_weights,
             valid_mask=effective_valid,
             pinned_mask=pinned_mask,
-            config=cfg.physics_config,
+            config=phys_cfg,
         )
         final_times = phys_final.filtered_times_s.copy()
     else:

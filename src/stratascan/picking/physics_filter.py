@@ -11,9 +11,12 @@ Enforces near-surface seismic refraction physics across a shot gather:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 from numpy.typing import NDArray
+
+WaveType = Literal["P", "SH"]
 
 
 @dataclass(frozen=True)
@@ -42,6 +45,25 @@ class PhysicsFilterConfig:
             raise ValueError("mad_multiplier must be strictly positive.")
         if self.local_window_size < 3:
             raise ValueError("local_window_size must be >= 3.")
+
+    @classmethod
+    def for_wave_type(cls, wave_type: WaveType) -> PhysicsFilterConfig:
+        """Return physically calibrated velocity-cone and tolerance defaults for `P` or `SH`."""
+        if wave_type == "SH":
+            return cls(
+                min_velocity_m_s=55.0,
+                max_velocity_m_s=3500.0,
+                consensus_tolerance_s=0.0080,
+                outlier_residual_s=0.0060,
+            )
+        if wave_type == "P":
+            return cls(
+                min_velocity_m_s=150.0,
+                max_velocity_m_s=6500.0,
+                consensus_tolerance_s=0.0045,
+                outlier_residual_s=0.0040,
+            )
+        raise ValueError(f"Unsupported wave_type '{wave_type}'. Expected 'P' or 'SH'.")
 
 
 @dataclass(frozen=True)
@@ -147,15 +169,20 @@ def _fit_local_robust_reference(
 
     max_slowness = 1.0 / cfg.min_velocity_m_s
     min_slowness = 1.0 / cfg.max_velocity_m_s
-    k_win = min(max(cfg.local_window_size, 3), n_in)
 
     ref = np.empty(n_all, dtype=np.float64)
     for idx, x0 in enumerate(all_offsets_sorted):
-        # Select k_win nearest inliers in offset space with LOESS tricube distance weights
+        # Select k_local nearest inliers in offset space with LOESS tricube distance weights
         # so sharp Layer-1 -> Layer-2 refraction crossovers do not pull near-offset direct waves
-        # onto the flatter refractor intercept.
+        # onto the flatter refractor intercept. Exclude non-pinned self so boundary outliers
+        # cannot self-leverage their own reference point.
         dist = np.abs(inlier_x - x0)
-        nbr_order = np.argsort(dist)[:k_win]
+        not_self = (dist > 1e-6) | (inlier_w > 1.5)
+        pool = np.flatnonzero(not_self)
+        if pool.size < 3:
+            pool = np.arange(n_in)
+        k_local = min(max(cfg.local_window_size, 3), pool.size)
+        nbr_order = pool[np.argsort(dist[pool])[:k_local]]
         nx = inlier_x[nbr_order]
         nt = inlier_t[nbr_order]
         nd = dist[nbr_order]

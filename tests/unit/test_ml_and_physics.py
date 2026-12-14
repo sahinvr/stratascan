@@ -372,3 +372,113 @@ def test_ensemble_pre_filter_hil_mute_and_override() -> None:
     assert res.pick_times_s[4] == pytest.approx(override_time, abs=1e-9)
     assert res.confidence_scores[4] == pytest.approx(1.0)
     assert res.flagged_reasons[4] == "manual_hil_override"
+
+
+def test_smooth_probabilities_sigma_sensitivity() -> None:
+    """Gaussian probability smoothing must depend continuously on sigma_samples."""
+    from stratascan.picking.ml_picker import _smooth_probabilities
+
+    spike = np.zeros((1, 51), dtype=np.float64)
+    spike[0, 25] = 1.0
+    sharp = _smooth_probabilities(spike, sigma_samples=0.5)
+    broad = _smooth_probabilities(spike, sigma_samples=2.5)
+    assert sharp[0, 25] > broad[0, 25]
+    assert broad[0, 22] > sharp[0, 22]
+
+
+def test_ml_picker_rejects_feature_name_mismatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LightGBMFirstBreakPicker must fail if booster feature names do not match FEATURE_NAMES."""
+    import lightgbm as lgb
+
+    fake_model = tmp_path / "bad_features.txt"
+    fake_model.write_text("dummy", encoding="utf-8")
+
+    class _FakeBooster:
+        def __init__(self, model_file: str) -> None:
+            self._file = model_file
+
+        def feature_name(self) -> list[str]:
+            return [*FEATURE_NAMES[:-1], "wrong_feature_name"]
+
+    monkeypatch.setattr(lgb, "Booster", _FakeBooster)
+    with pytest.raises(ValueError, match="FEATURE_NAMES"):
+        LightGBMFirstBreakPicker(MLPickerConfig(model_path=fake_model))
+
+
+def test_training_config_blocks_reserved_benchmark_seeds() -> None:
+    """TrainingConfig must reject any reserved benchmark seed (42, 43, 44)."""
+    from stratascan.picking.ml_picker import RESERVED_BENCHMARK_SEEDS, TrainingConfig
+
+    assert {42, 43, 44}.issubset(RESERVED_BENCHMARK_SEEDS)
+    for bad_seed in (42, 43, 44):
+        with pytest.raises(ValueError, match="benchmark"):
+            TrainingConfig(train_seed=bad_seed)
+        with pytest.raises(ValueError, match="benchmark"):
+            TrainingConfig(val_seed=bad_seed)
+
+
+def test_physics_filter_sh_mode_and_boundary_outlier_repair() -> None:
+    """SH PhysicsFilterConfig must preserve 100 m/s ZE curves and repair boundary outliers."""
+    from stratascan.picking.physics_filter import PhysicsFilterConfig, filter_picks_physics
+
+    offsets = np.arange(2.0, 50.0, 2.0, dtype=np.float64)
+    sh_cfg = PhysicsFilterConfig.for_wave_type("SH")
+    ze_picks = 0.005 + offsets / 100.0
+    res_clean = filter_picks_physics(offsets, ze_picks, config=sh_cfg)
+    assert not np.any(res_clean.outlier_mask)
+    np.testing.assert_allclose(res_clean.filtered_times_s, ze_picks, atol=1e-4)
+
+    # Boundary far-offset trace with +30 ms noise spike must not self-leverage reference curve
+    p_cfg = PhysicsFilterConfig.for_wave_type("P")
+    p_picks = 0.010 + offsets / 1000.0
+    noisy = p_picks.copy()
+    noisy[-1] += 0.030
+    scores = np.ones_like(noisy)
+    scores[-1] = 0.20
+    res_boundary = filter_picks_physics(offsets, noisy, scores=scores, config=p_cfg)
+    assert bool(res_boundary.outlier_mask[-1]) is True
+    assert bool(res_boundary.repaired_mask[-1]) is True
+    assert abs(res_boundary.filtered_times_s[-1] - p_picks[-1]) < 0.004
+
+
+def test_sh_inverted_polarity_ze_end_to_end() -> None:
+    """End-to-end SH picking + refraction + TBDY classification for inverted-polarity ZE soil."""
+    from stratascan.modeling.refraction import fit_refraction_model
+    from stratascan.modeling.vs30 import compute_vs30_from_refraction_model
+    from stratascan.preprocessing.filters import PreprocessingConfig
+    from stratascan.standards.tbdy2018 import classify_tbdy2018
+
+    syn = generate_synthetic_gather(
+        SyntheticConfig(
+            layer_model=LayerModel(velocities_m_s=(100.0, 170.0), thicknesses_m=(6.0,)),
+            dominant_freq_hz=25.0,
+            polarity=-1,
+            snr_db=12.0,
+            record_length_s=0.60,
+            dead_trace_probability=0.0,
+            corrupted_trace_probability=0.0,
+            seed=1234,
+        )
+    )
+    res = pick_gather_ensemble(
+        syn.gather,
+        EnsembleConfig(
+            wave_type="SH",
+            prep_config=PreprocessingConfig(
+                bandpass_low_hz=8.0,
+                bandpass_high_hz=120.0,
+                zero_phase=False,
+            ),
+        ),
+    )
+    mae_ms = float(np.mean(np.abs(res.pick_times_s - syn.first_breaks_s)) * 1000.0)
+    assert mae_ms < 2.0
+
+    ref = fit_refraction_model(syn.gather.offsets_m, res.pick_times_s, wave_type="SH")
+    vs30 = compute_vs30_from_refraction_model(ref)
+    cls = classify_tbdy2018(vs30.vs30_m_s)
+    assert vs30.vs30_m_s < 180.0
+    assert cls.soil_class.value == "ZE"
