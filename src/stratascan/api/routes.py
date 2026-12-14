@@ -336,7 +336,36 @@ async def health_check(request: Request) -> HealthResponse:
     )
 
 
-@router.post("/api/v1/pick", response_model=PickResponse, tags=["picking"])
+@router.post(
+    "/api/v1/pick",
+    response_model=PickResponse,
+    tags=["picking"],
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/json": {"schema": PickRequest.model_json_schema()},
+                "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["file"],
+                        "properties": {
+                            "file": {
+                                "type": "string",
+                                "format": "binary",
+                                "description": "SEG-Y (.sgy/.segy) or SEG-2 (.sg2/.dat) file.",
+                            },
+                            "options": {
+                                "type": "string",
+                                "description": "Optional JSON-serialized PickRequest settings.",
+                            },
+                        },
+                    }
+                },
+            },
+        }
+    },
+)
 async def pick_first_breaks(request: Request) -> PickResponse:
     """Run dual-phase preprocessing and Hybrid+Physics first-break picking.
 
@@ -449,7 +478,36 @@ async def pick_first_breaks(request: Request) -> PickResponse:
     )
 
 
-@router.post("/api/v1/spectrum", response_model=SpectrumResponse, tags=["spectral"])
+@router.post(
+    "/api/v1/spectrum",
+    response_model=SpectrumResponse,
+    tags=["spectral"],
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/json": {"schema": SpectrumRequest.model_json_schema()},
+                "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["file"],
+                        "properties": {
+                            "file": {
+                                "type": "string",
+                                "format": "binary",
+                                "description": "SEG-Y (.sgy/.segy) or SEG-2 (.sg2/.dat) file.",
+                            },
+                            "options": {
+                                "type": "string",
+                                "description": "Optional JSON-serialized SpectrumRequest settings.",
+                            },
+                        },
+                    }
+                },
+            },
+        }
+    },
+)
 async def compute_spectrum_endpoint(request: Request) -> SpectrumResponse:
     """Compute gather-averaged raw vs. processed FFT power spectra and single-trace STFT."""
     settings = cast(Settings, request.app.state.settings)

@@ -76,6 +76,7 @@ class SiteSpecialConditions(BaseModel):
     peat_or_organic_clay_thickness_m: float = Field(default=0.0, ge=0.0)
     high_plasticity_clay_thickness_m: float = Field(default=0.0, ge=0.0)  # PI > 50
     very_thick_soft_clay_thickness_m: float = Field(default=0.0, ge=0.0)  # > 35 m
+    very_thick_soft_clay_cu_kpa: float | None = Field(default=None, ge=0.0)  # cu < 50 kPa
     requires_site_specific_study_override: bool = False
 
     # ZE soft-clay criterion (thickness > 3 m with PI > 20, w >= 40%, cu < 25 kPa)
@@ -106,10 +107,18 @@ class SiteSpecialConditions(BaseModel):
                 f"({self.high_plasticity_clay_thickness_m:.2f} m > 8.0 m)."
             )
         if self.very_thick_soft_clay_thickness_m > 35.0:
-            triggers.append(
-                f"Very thick soft-to-medium stiff clay "
-                f"({self.very_thick_soft_clay_thickness_m:.2f} m > 35.0 m)."
-            )
+            if self.very_thick_soft_clay_cu_kpa is None:
+                triggers.append(
+                    "Very thick clay (> 35.0 m: "
+                    f"{self.very_thick_soft_clay_thickness_m:.2f} m); "
+                    "cu < 50 kPa laboratory verification required for TBDY 2018 ZF rule."
+                )
+            elif self.very_thick_soft_clay_cu_kpa < 50.0:
+                triggers.append(
+                    "Very thick soft-to-medium stiff clay "
+                    f"({self.very_thick_soft_clay_thickness_m:.2f} m > 35.0 m, "
+                    f"cu = {self.very_thick_soft_clay_cu_kpa:.1f} kPa < 50.0 kPa)."
+                )
         if self.requires_site_specific_study_override:
             triggers.append("Explicit site-specific investigation override flagged (ZF).")
         return tuple(triggers)
@@ -264,12 +273,28 @@ def build_tbdy2018_report(
         if w not in warnings_list:
             warnings_list.append(w)
 
-    if classification.requires_site_specific_study:
+    scope_warning = (
+        "TBDY 2018 Table 16.1 classification is computed from surface seismic (Vs)30 only; "
+        "borehole (N60)30 and (cu)30 criteria remain outside surface seismic scope and "
+        "must be verified when geotechnical boring data is available."
+    )
+    if scope_warning not in warnings_list:
+        warnings_list.append(scope_warning)
+
+    is_empirical = vs30_result.is_empirical_estimate or not vs30_result.is_measured_vs
+    bottom_vs = vs30_result.contributions[-1].vs_m_s if vs30_result.contributions else 0.0
+
+    if classification.requires_site_specific_study and is_empirical:
+        compliance_status = "requires_site_specific_study_zf_and_empirical_not_code_compliant"
+    elif classification.requires_site_specific_study:
         compliance_status = "requires_site_specific_study_zf"
-    elif vs30_result.is_empirical_estimate or not vs30_result.is_measured_vs:
+    elif is_empirical:
         compliance_status = "preliminary_empirical_estimate_not_code_compliant"
     elif vs30_result.extrapolated:
-        compliance_status = "measured_vs_with_shallow_extrapolation_warning"
+        if vs30_result.extrapolated_thickness_m > 5.0 or bottom_vs <= 760.0:
+            compliance_status = "preliminary_shallow_extrapolation_not_code_compliant"
+        else:
+            compliance_status = "measured_vs_with_minor_bedrock_extrapolation"
     else:
         compliance_status = "measured_vs_full_30m_compliant"
 

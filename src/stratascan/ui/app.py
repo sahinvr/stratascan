@@ -704,17 +704,21 @@ def main() -> None:
     trigger_delay_val: float | None = 0.0 if t0_mode == "fixed_0" else None
     allow_emp_vs = bool(st.session_state.get("allow_empirical_vs", False))
     emp_ratio = float(st.session_state.get("empirical_vp_vs_ratio", 2.0))
-    ze_soft_on = bool(st.session_state.get("cond_ze_soft", False))
+    soft35_cu_raw = float(st.session_state.get("cond_soft35_cu", 0.0))
+    ze_pi_raw = float(st.session_state.get("cond_ze_pi", 0.0))
+    ze_w_raw = float(st.session_state.get("cond_ze_w", 0.0))
+    ze_cu_raw = float(st.session_state.get("cond_ze_cu", 0.0))
     special_conds: dict[str, Any] = {
         "liquefaction_potential": bool(st.session_state.get("cond_liq", False)),
         "collapsible_or_sensitive_clay": bool(st.session_state.get("cond_col", False)),
         "peat_or_organic_clay_thickness_m": float(st.session_state.get("cond_peat", 0.0)),
         "high_plasticity_clay_thickness_m": float(st.session_state.get("cond_pi50", 0.0)),
         "very_thick_soft_clay_thickness_m": float(st.session_state.get("cond_soft35", 0.0)),
-        "soft_clay_thickness_m": 4.0 if ze_soft_on else 0.0,
-        "soft_clay_plasticity_index": 25.0 if ze_soft_on else None,
-        "soft_clay_water_content_pct": 45.0 if ze_soft_on else None,
-        "soft_clay_undrained_shear_kpa": 20.0 if ze_soft_on else None,
+        "very_thick_soft_clay_cu_kpa": soft35_cu_raw if soft35_cu_raw > 0.0 else None,
+        "soft_clay_thickness_m": float(st.session_state.get("cond_ze_thick", 0.0)),
+        "soft_clay_plasticity_index": ze_pi_raw if ze_pi_raw > 0.0 else None,
+        "soft_clay_water_content_pct": ze_w_raw if ze_w_raw > 0.0 else None,
+        "soft_clay_undrained_shear_kpa": ze_cu_raw if ze_cu_raw > 0.0 else None,
     }
     site_id_val = str(st.session_state.get("site_id_input", "SITE-01"))
 
@@ -1243,11 +1247,25 @@ def main() -> None:
                     sc1.text_input(t("site_id_label", lang), value=site_id_val, key="site_id_input")
                     sc1.checkbox(t("cond_liquefaction", lang), key="cond_liq")
                     sc1.checkbox(t("cond_collapsible", lang), key="cond_col")
-                    sc1.checkbox(t("cond_ze_soft", lang), key="cond_ze_soft")
+                    sc1.number_input(
+                        t("cond_ze_thickness", lang), min_value=0.0, step=0.5, key="cond_ze_thick"
+                    )
+                    sc1.number_input(
+                        t("cond_ze_pi", lang), min_value=0.0, step=1.0, key="cond_ze_pi"
+                    )
+                    sc1.number_input(
+                        t("cond_ze_w", lang), min_value=0.0, step=1.0, key="cond_ze_w"
+                    )
+                    sc1.number_input(
+                        t("cond_ze_cu", lang), min_value=0.0, step=1.0, key="cond_ze_cu"
+                    )
                     sc2.number_input(t("cond_peat", lang), min_value=0.0, step=0.5, key="cond_peat")
                     sc2.number_input(t("cond_pi50", lang), min_value=0.0, step=0.5, key="cond_pi50")
                     sc2.number_input(
                         t("cond_soft35", lang), min_value=0.0, step=1.0, key="cond_soft35"
+                    )
+                    sc2.number_input(
+                        t("cond_soft35_cu", lang), min_value=0.0, step=5.0, key="cond_soft35_cu"
                     )
 
     # =========================================================================

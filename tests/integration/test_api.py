@@ -545,3 +545,17 @@ def test_pick_endpoint_supports_sh_wave_type(client: TestClient) -> None:
     # 110 -> 220 m/s SH arrival at far offset 32m (~145+ ms)
     assert float(valid_picks[-1]) > 140.0
     assert float(offsets[-1]) == pytest.approx(32.0)
+
+
+def test_openapi_schema_documents_json_and_multipart_bodies(client: TestClient) -> None:
+    """OpenAPI schema documents application/json and multipart/form-data for /pick & /spectrum."""
+    resp = client.get("/openapi.json")
+    assert resp.status_code == 200
+    spec = resp.json()
+    for path in ("/api/v1/pick", "/api/v1/spectrum"):
+        op = spec["paths"][path]["post"]
+        content = op["requestBody"]["content"]
+        assert "application/json" in content
+        assert "multipart/form-data" in content
+        props = content["multipart/form-data"]["schema"]["properties"]
+        assert "file" in props and "options" in props

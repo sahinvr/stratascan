@@ -357,3 +357,61 @@ def test_reverse_shot_pcolormesh_and_tanh_soft_clipping() -> None:
     assert isinstance(fig, go.Figure)
     png = export_gather_png(rev_gather, display_config=cfg, dpi=150)
     assert png[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_dynamic_pdf_zf_warnings_and_tall_png_pagination() -> None:
+    """Dynamic PDF must handle long Turkish ZF cards, >8 warnings, and tall PNG aspect ratios."""
+    import io
+
+    from PIL import Image
+
+    from stratascan.modeling.vs30 import VsLayer, compute_vs30
+    from stratascan.standards.tbdy2018 import SiteSpecialConditions, build_tbdy2018_report
+    from stratascan.viz.pdf_report import (
+        PDFReportInput,
+        PDFReportLayer,
+        _scaled_png_dimensions_mm,
+        build_engineering_pdf_report,
+    )
+
+    vs30_res = compute_vs30(
+        [VsLayer(thickness_m=15.0, vs_m_s=190.0), VsLayer(thickness_m=None, vs_m_s=310.0)],
+        is_measured_vs=False,
+        is_empirical_estimate=True,
+    )
+    rep = build_tbdy2018_report(
+        vs30_res,
+        special_conditions=SiteSpecialConditions(liquefaction_potential=True),
+        site_id="İSTANBUL-ZF-UZUN",
+    )
+
+    # Tall portrait PNG (1000x1600) so Figure 1 + Figure 2 cannot fit on a single Page 2
+    buf = io.BytesIO()
+    Image.new("RGB", (1000, 1600), color=(220, 230, 240)).save(buf, format="PNG")
+    tall_png = buf.getvalue()
+    rw, rh = _scaled_png_dimensions_mm(tall_png, max_w_mm=186.0, max_h_mm=115.0)
+    assert rh == pytest.approx(115.0)
+    assert rw == pytest.approx(115.0 * (1000.0 / 1600.0), rel=1e-3)
+
+    many_warnings = tuple(f"Ek mühendislik uyarısı numarası #{k}" for k in range(1, 13))
+    pdf_bytes = build_engineering_pdf_report(
+        PDFReportInput(
+            site_id="İSTANBUL-ZF-UZUN",
+            source_name="uzun_saha_denemesi.dat",
+            wave_type="P",
+            lang="tr",
+            n_traces=24,
+            n_picked=22,
+            tbdy_report=rep,
+            layers=(
+                PDFReportLayer(1, 0.0, 15.0, 15.0, 380.0, "P", 190.0, False, True),
+                PDFReportLayer(2, 15.0, None, None, 620.0, "P", 310.0, False, True),
+            ),
+            warnings=many_warnings,
+            seismogram_png=tall_png,
+            velocity_png=tall_png,
+        )
+    )
+    assert pdf_bytes[:5] == b"%PDF-"
+    assert b"/Type /Page" in pdf_bytes
+    assert len(pdf_bytes) > 15_000

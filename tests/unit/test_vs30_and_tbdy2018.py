@@ -235,3 +235,66 @@ def test_tbdy2018_report_pydantic_schema_and_compliance_status() -> None:
     assert emp_report.is_empirical_vs_estimate is True
     assert emp_report.extrapolated_to_30m is True
     assert len(emp_report.warnings) >= 2
+    assert any("(N60)30" in w and "(cu)30" in w for w in emp_report.warnings)
+
+    # ZF + empirical must produce dedicated combined non-compliant status
+    zf_emp_report = build_tbdy2018_report(
+        vs30_emp,
+        special_conditions=SiteSpecialConditions(liquefaction_potential=True),
+    )
+    assert (
+        zf_emp_report.code_compliance_status
+        == "requires_site_specific_study_zf_and_empirical_not_code_compliant"
+    )
+
+    # Shallow extrapolation (> 5 m or <= 760 m/s) vs minor bedrock extrap (<= 5 m, > 760 m/s)
+    vs30_shallow_extrap = compute_vs30(
+        [VsLayer(thickness_m=18.0, vs_m_s=350.0), VsLayer(thickness_m=None, vs_m_s=650.0)]
+    )
+    shallow_rep = build_tbdy2018_report(vs30_shallow_extrap)
+    assert (
+        shallow_rep.code_compliance_status
+        == "preliminary_shallow_extrapolation_not_code_compliant"
+    )
+
+    vs30_minor_bedrock = compute_vs30(
+        [
+            VsLayer(thickness_m=12.0, vs_m_s=280.0),
+            VsLayer(thickness_m=14.0, vs_m_s=500.0),
+            VsLayer(thickness_m=None, vs_m_s=850.0),
+        ]
+    )
+    bedrock_rep = build_tbdy2018_report(vs30_minor_bedrock)
+    assert bedrock_rep.code_compliance_status == "measured_vs_with_minor_bedrock_extrapolation"
+
+
+def test_tbdy2018_very_thick_clay_requires_cu_lt_50_kpa() -> None:
+    """TBDY >35 m clay ZF rule depends on cu < 50 kPa or verification note when unmeasured."""
+    # cu not provided -> triggers ZF with verification note
+    res_unmeasured = classify_tbdy2018(
+        260.0,
+        special_conditions=SiteSpecialConditions(very_thick_soft_clay_thickness_m=40.0),
+    )
+    assert res_unmeasured.soil_class == TBDY2018SoilClass.ZF
+    assert any("cu < 50 kPa" in tr for tr in res_unmeasured.zf_triggers)
+
+    # cu < 50 kPa -> triggers ZF
+    res_soft = classify_tbdy2018(
+        260.0,
+        special_conditions=SiteSpecialConditions(
+            very_thick_soft_clay_thickness_m=40.0,
+            very_thick_soft_clay_cu_kpa=35.0,
+        ),
+    )
+    assert res_soft.soil_class == TBDY2018SoilClass.ZF
+
+    # cu >= 50 kPa -> stiff clay, does NOT trigger ZF
+    res_stiff = classify_tbdy2018(
+        260.0,
+        special_conditions=SiteSpecialConditions(
+            very_thick_soft_clay_thickness_m=40.0,
+            very_thick_soft_clay_cu_kpa=65.0,
+        ),
+    )
+    assert res_stiff.soil_class == TBDY2018SoilClass.ZD
+    assert res_stiff.requires_site_specific_study is False

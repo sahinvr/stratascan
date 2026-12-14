@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import logging
+import struct
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -220,6 +221,45 @@ def _labels(lang: ReportLanguage) -> dict[str, str]:
     }
 
 
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
+def _png_dimensions_px(png_bytes: bytes) -> tuple[int, int] | None:
+    """Parse `(width, height)` in pixels from a PNG IHDR header when present."""
+    if len(png_bytes) < 24 or png_bytes[:8] != _PNG_MAGIC or png_bytes[12:16] != b"IHDR":
+        return None
+    px_w, px_h = struct.unpack(">II", png_bytes[16:24])
+    if px_w == 0 or px_h == 0:
+        return None
+    return int(px_w), int(px_h)
+
+
+def _scaled_png_dimensions_mm(
+    png_bytes: bytes,
+    *,
+    max_w_mm: float = 186.0,
+    max_h_mm: float = 115.0,
+) -> tuple[float, float]:
+    """Compute proportional `(width_mm, height_mm)` bounded inside `(max_w_mm, max_h_mm)`."""
+    dims = _png_dimensions_px(png_bytes)
+    if dims is None:
+        return max_w_mm, min(max_h_mm, 105.0)
+    px_w, px_h = dims
+    aspect = px_h / px_w
+    render_w = max_w_mm
+    render_h = render_w * aspect
+    if render_h > max_h_mm:
+        render_h = max_h_mm
+        render_w = render_h / aspect
+    return render_w, render_h
+
+
+def _count_wrapped_lines(pdf: FPDF, width: float, line_h: float, text: str) -> int:
+    """Measure wrapped line count using fpdf2 dry-run layout."""
+    lines = pdf.multi_cell(width, line_h, text, align="L", dry_run=True, output="LINES")
+    return max(1, len(lines)) if isinstance(lines, (list, tuple)) else 1
+
+
 def _safe_text(text: str) -> str:
     """Normalize rare whitespace/control chars so DejaVu renders cleanly."""
     return " ".join(text.replace("\r", " ").replace("\n", " ").split())
@@ -267,16 +307,39 @@ def build_engineering_pdf_report(data: PDFReportInput) -> bytes:
         soil_code = cls.soil_class.value
         r, g, b = _CLASS_RGB.get(soil_code, (30, 64, 175))
 
+        desc = cls.description_tr if data.lang == "tr" else cls.description_en
+        desc_text = _safe_text(
+            f"Vs30 = {rep.vs30_m_s:.1f} m/s · {cls.vs30_threshold_rule} · {desc}"
+        )
+        extrap_str = (
+            lbl["extrap_yes"].format(m=rep.extrapolated_thickness_m)
+            if rep.extrapolated_to_30m
+            else lbl["extrap_no"]
+        )
+        status_text = _safe_text(
+            f"Resolved: {rep.resolved_depth_m:.1f} m | 30 m Extrap: {extrap_str} | "
+            f"Status: {rep.code_compliance_status}"
+        )
+
+        # Dynamically size box height so long Turkish ZF/compliance lines never overflow
+        pdf.set_font("DejaVu", "B", 8.2)
+        n_desc_lines = _count_wrapped_lines(pdf, 151.0, 4.2, desc_text)
+        pdf.set_font("DejaVu", "", 7.4)
+        n_status_lines = _count_wrapped_lines(pdf, 151.0, 3.9, status_text)
+        text_h = 4.2 + n_desc_lines * 4.2 + n_status_lines * 3.9
+        box_h = max(29.0, text_h + 6.0)
+
         box_y = pdf.get_y()
         pdf.set_fill_color(248, 250, 252)
         pdf.set_draw_color(r, g, b)
         pdf.set_line_width(0.6)
-        pdf.rect(12.0, box_y, 186.0, 29.0, style="DF")
+        pdf.rect(12.0, box_y, 186.0, box_h, style="DF")
 
-        # Colored soil class badge on left
+        # Colored soil class badge on left (vertically centered inside dynamic box)
+        badge_y = box_y + max(3.5, 0.5 * (box_h - 22.0))
         pdf.set_fill_color(r, g, b)
-        pdf.rect(14.5, box_y + 3.5, 26.0, 22.0, style="F")
-        pdf.set_xy(14.5, box_y + 9.5)
+        pdf.rect(14.5, badge_y, 26.0, 22.0, style="F")
+        pdf.set_xy(14.5, badge_y + 6.0)
         pdf.set_font("DejaVu", "B", 16.0)
         pdf.set_text_color(255, 255, 255)
         pdf.cell(26.0, 10.0, soil_code, align="C")
@@ -287,35 +350,17 @@ def build_engineering_pdf_report(data: PDFReportInput) -> bytes:
         pdf.set_text_color(r, g, b)
         pdf.cell(151.0, 4.2, lbl["tbdy_title"], new_x="LMARGIN", new_y="NEXT")
 
-        desc = cls.description_tr if data.lang == "tr" else cls.description_en
         pdf.set_x(43.5)
         pdf.set_font("DejaVu", "B", 8.2)
         pdf.set_text_color(15, 23, 42)
-        pdf.multi_cell(
-            151.0,
-            4.2,
-            _safe_text(f"Vs30 = {rep.vs30_m_s:.1f} m/s · {cls.vs30_threshold_rule} · {desc}"),
-            align="L",
-        )
+        pdf.multi_cell(151.0, 4.2, desc_text, align="L")
 
-        extrap_str = (
-            lbl["extrap_yes"].format(m=rep.extrapolated_thickness_m)
-            if rep.extrapolated_to_30m
-            else lbl["extrap_no"]
-        )
         pdf.set_x(43.5)
         pdf.set_font("DejaVu", "", 7.4)
         pdf.set_text_color(51, 65, 85)
-        pdf.multi_cell(
-            151.0,
-            3.9,
-            _safe_text(
-                f"Resolved: {rep.resolved_depth_m:.1f} m | 30 m Extrap: {extrap_str} | "
-                f"Status: {rep.code_compliance_status}"
-            ),
-            align="L",
-        )
-        pdf.set_y(max(box_y + 31.0, pdf.get_y() + 2.5))
+        pdf.multi_cell(151.0, 3.9, status_text, align="L")
+
+        pdf.set_y(max(box_y + box_h + 2.0, pdf.get_y() + 2.0))
         pdf.set_line_width(0.2)
 
         # Prominent warning banners for empirical estimates or ZF triggers
@@ -452,7 +497,7 @@ def build_engineering_pdf_report(data: PDFReportInput) -> bytes:
         _render_section_heading(pdf, lbl["warn_title"])
         pdf.set_font("DejaVu", "", 7.6)
         pdf.set_text_color(71, 85, 105)
-        for warning in all_warnings[:8]:
+        for warning in all_warnings:
             pdf.multi_cell(186.0, 4.0, f"• {_safe_text(warning)}", align="L")
             pdf.ln(0.5)
 
@@ -471,14 +516,41 @@ def build_engineering_pdf_report(data: PDFReportInput) -> bytes:
             pdf.set_font("DejaVu", "B", 8.5)
             pdf.set_text_color(15, 23, 42)
             pdf.cell(0.0, 5.0, lbl["fig_seis"], new_x="LMARGIN", new_y="NEXT")
-            pdf.image(io.BytesIO(data.seismogram_png), x=12.0, y=pdf.get_y() + 1.0, w=186.0)
-            pdf.set_y(pdf.get_y() + 118.0)
+            render_w, render_h = _scaled_png_dimensions_mm(
+                data.seismogram_png, max_w_mm=186.0, max_h_mm=115.0
+            )
+            img_x = 12.0 + 0.5 * (186.0 - render_w)
+            img_y = pdf.get_y() + 1.0
+            pdf.image(
+                io.BytesIO(data.seismogram_png),
+                x=img_x,
+                y=img_y,
+                w=render_w,
+                h=render_h,
+            )
+            pdf.set_y(img_y + render_h + 6.0)
 
         if data.velocity_png is not None:
+            render_w, render_h = _scaled_png_dimensions_mm(
+                data.velocity_png, max_w_mm=186.0, max_h_mm=115.0
+            )
+            remaining_h = pdf.h - pdf.b_margin - pdf.get_y()
+            if remaining_h < render_h + 12.0:
+                pdf.add_page()
+                pdf.set_y(16.0)
             pdf.set_font("DejaVu", "B", 8.5)
             pdf.set_text_color(15, 23, 42)
             pdf.cell(0.0, 5.0, lbl["fig_vel"], new_x="LMARGIN", new_y="NEXT")
-            pdf.image(io.BytesIO(data.velocity_png), x=12.0, y=pdf.get_y() + 1.0, w=186.0)
+            img_x = 12.0 + 0.5 * (186.0 - render_w)
+            img_y = pdf.get_y() + 1.0
+            pdf.image(
+                io.BytesIO(data.velocity_png),
+                x=img_x,
+                y=img_y,
+                w=render_w,
+                h=render_h,
+            )
+            pdf.set_y(img_y + render_h + 4.0)
 
     out: Any = pdf.output()
     return bytes(out)
