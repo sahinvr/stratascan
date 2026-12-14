@@ -1,0 +1,241 @@
+"""Unit tests for dual-phase ML features, LightGBM picker, physics filter, and hybrid ensemble."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from stratascan.io.reader import read_seismic_file
+from stratascan.io.synthetic import SyntheticConfig, WaveletType, generate_synthetic_gather
+from stratascan.picking.ensemble import (
+    EnsembleConfig,
+    estimate_local_snr_db,
+    pick_gather_ensemble,
+)
+from stratascan.picking.features import (
+    FEATURE_NAMES,
+    N_FEATURES,
+    extract_trace_features,
+    preprocess_dual_phase,
+)
+from stratascan.picking.ml_picker import (
+    DEFAULT_MODEL_PATH,
+    MAX_MODEL_SIZE_BYTES,
+    LightGBMFirstBreakPicker,
+    MLPickerConfig,
+    TrainingConfig,
+)
+from stratascan.picking.physics_filter import (
+    PhysicsFilterConfig,
+    filter_picks_physics,
+)
+
+SAMPLE_SEGY_PATH = (
+    Path(__file__).resolve().parents[2] / "data" / "sample" / "sample_refraction_24ch.sgy"
+)
+
+
+def test_extract_trace_features_shape_finiteness_and_scale_invariance() -> None:
+    """Dual-phase feature matrix must have fixed shape, finite values, and gain invariance."""
+    syn = generate_synthetic_gather(
+        SyntheticConfig(
+            n_traces=4,
+            snr_db=15.0,
+            dead_trace_indices=(2,),
+            corrupted_trace_indices=(),
+            seed=301,
+        )
+    )
+    prep_c, prep_z = preprocess_dual_phase(syn.gather)
+    fs = syn.gather.sampling_rate_hz
+
+    feats = extract_trace_features(prep_c.gather.traces[0], prep_z.gather.traces[0], fs)
+    assert feats.shape == (syn.gather.n_samples, N_FEATURES)
+    assert len(FEATURE_NAMES) == N_FEATURES
+    assert np.all(np.isfinite(feats))
+
+    # Scaling both traces by 100x must preserve scale-invariant features closely
+    feats_scaled = extract_trace_features(
+        100.0 * prep_c.gather.traces[0], 100.0 * prep_z.gather.traces[0], fs
+    )
+    np.testing.assert_allclose(feats, feats_scaled, rtol=1e-3, atol=1e-3)
+
+    # Dead trace produces exact zero feature matrix
+    feats_dead = extract_trace_features(prep_c.gather.traces[2], prep_z.gather.traces[2], fs)
+    assert np.all(feats_dead == 0.0)
+
+
+def test_training_config_blocks_data_leakage_seeds() -> None:
+    """TrainingConfig must reject identical train/val seeds or reserved benchmark seed=42."""
+    with pytest.raises(ValueError, match="strictly different"):
+        TrainingConfig(train_seed=100, val_seed=100)
+
+    with pytest.raises(ValueError, match="reserved benchmark"):
+        TrainingConfig(train_seed=42, val_seed=200)
+
+    with pytest.raises(ValueError, match="reserved benchmark"):
+        TrainingConfig(train_seed=100, val_seed=42)
+
+
+def test_shipped_lightgbm_model_artifact_exists_under_5mb_and_picks_accurately() -> None:
+    """Trained LightGBM model artifact must be <5 MB and accurately pick unseen gathers."""
+    assert DEFAULT_MODEL_PATH.exists(), f"Missing model artifact: {DEFAULT_MODEL_PATH}"
+    assert DEFAULT_MODEL_PATH.stat().st_size < MAX_MODEL_SIZE_BYTES
+
+    picker = LightGBMFirstBreakPicker(MLPickerConfig(model_path=DEFAULT_MODEL_PATH))
+
+    for wavelet in ("minimum_phase", "ricker"):
+        w: WaveletType = wavelet
+        syn = generate_synthetic_gather(
+            SyntheticConfig(
+                n_traces=16,
+                wavelet_type=w,
+                snr_db=14.0,
+                dead_trace_indices=(3,),
+                corrupted_trace_indices=(10,),
+                seed=505,
+            )
+        )
+        res = picker.pick_gather(syn.gather)
+        assert res.picks.method == "lightgbm"
+        assert res.probabilities.shape == (syn.gather.n_traces, syn.gather.n_samples)
+        assert np.all((res.probabilities >= 0.0) & (res.probabilities <= 1.0))
+        assert bool(res.picks.valid_mask[3]) is False
+        assert bool(res.picks.valid_mask[10]) is False
+
+        healthy = res.picks.valid_mask
+        err_ms = np.abs(res.picks.pick_times_s[healthy] - syn.first_breaks_s[healthy]) * 1000.0
+        assert float(np.median(err_ms)) <= 1.5
+
+
+def test_physics_filter_repairs_gross_outliers_and_enforces_monotonicity() -> None:
+    """Physics filter should repair severe spike outliers on a 2-layer concave curve."""
+    offsets = np.arange(2.0, 50.0, 2.0, dtype=np.float64)
+    # 2-layer concave refraction traveltime curve (V1=500 m/s, V2=1800 m/s)
+    t_direct = offsets / 500.0 + 0.015
+    t_head = offsets / 1800.0 + 0.032
+    truth = np.minimum(t_direct, t_head)
+
+    noisy = truth.copy()
+    # Inject 4 severe outliers (early noise trigger, late coda jump, monotonicity inversion)
+    noisy[5] = 0.008  # -22 ms early spike
+    noisy[11] = 0.145  # +100 ms late jump
+    noisy[17] = 0.012  # gross monotonicity inversion
+    noisy[22] = 0.210  # far-offset late jump
+
+    res = filter_picks_physics(offsets, noisy, config=PhysicsFilterConfig())
+    for bad_idx in (5, 11, 17, 22):
+        assert bool(res.outlier_mask[bad_idx]) is True
+        assert bool(res.repaired_mask[bad_idx]) is True
+
+    # Repaired curve must be strictly monotonically non-decreasing with offset
+    assert np.all(np.diff(res.filtered_times_s) >= -1e-9)
+
+    # All repaired picks should stay close to true 2-layer refraction traveltimes
+    err_ms = np.abs(res.filtered_times_s - truth) * 1000.0
+    assert float(np.max(err_ms)) < 4.0
+    assert float(np.median(err_ms)) < 0.5
+
+
+def test_physics_filter_handles_unsorted_offsets_and_invalid_config() -> None:
+    """Physics filter should handle arbitrary offset ordering and reject bad velocity bounds."""
+    with pytest.raises(ValueError, match="Velocity bounds"):
+        PhysicsFilterConfig(min_velocity_m_s=2000.0, max_velocity_m_s=1000.0)
+
+    offsets = np.array([12.0, 4.0, 20.0, 8.0, 16.0, 24.0], dtype=np.float64)
+    times = 0.015 + offsets / 600.0
+    times[2] = 0.150  # outlier at offset 20 m
+
+    res = filter_picks_physics(offsets, times)
+    assert bool(res.outlier_mask[2]) is True
+    order = np.argsort(offsets)
+    assert np.all(np.diff(res.filtered_times_s[order]) >= -1e-9)
+
+
+def test_hybrid_ensemble_confidence_scoring_and_flagging() -> None:
+    """Hybrid ensemble should yield calibrated confidence scores and clear HIL flags."""
+    syn = generate_synthetic_gather(
+        SyntheticConfig(
+            n_traces=24,
+            wavelet_type="minimum_phase",
+            snr_db=14.0,
+            add_mains_hum=True,
+            mains_hum_ratio=0.12,
+            apply_far_offset_attenuation=True,
+            dead_trace_indices=(6,),
+            corrupted_trace_indices=(15,),
+            seed=606,
+        )
+    )
+    res = pick_gather_ensemble(syn.gather, EnsembleConfig())
+
+    assert res.n_traces == 24
+    assert res.flagged_reasons[6] == "dead_channel"
+    assert res.confidence_levels[6] == "low"
+    assert res.flagged_reasons[15] == "corrupted_channel"
+    assert res.confidence_levels[15] == "low"
+
+    healthy = res.valid_mask
+    assert np.all((res.confidence_scores[healthy] >= 0.0) & (res.confidence_scores[healthy] <= 1.0))
+    assert sum(1 for lv in res.confidence_levels if lv == "high") >= 12
+
+    err_ms = np.abs(res.pick_times_s[healthy] - syn.first_breaks_s[healthy]) * 1000.0
+    assert float(np.mean(err_ms)) <= 1.5
+    assert float(np.mean(err_ms <= 2.0)) >= 0.90
+
+    # Monotonicity on healthy traces
+    valid_idx = np.flatnonzero(healthy)
+    order = valid_idx[np.argsort(syn.gather.offsets_m[valid_idx])]
+    assert np.all(np.diff(res.pick_times_s[order]) >= -1e-6)
+
+
+def test_estimate_local_snr_db_positive_on_signal_and_nan_on_dead() -> None:
+    """Local SNR estimator should return positive dB on clean arrivals and NaN on dead traces."""
+    syn = generate_synthetic_gather(
+        SyntheticConfig(
+            n_traces=4,
+            snr_db=18.0,
+            add_mains_hum=False,
+            dead_trace_indices=(1,),
+            corrupted_trace_indices=(),
+            seed=707,
+        )
+    )
+    snr_live = estimate_local_snr_db(
+        syn.gather.traces[0], float(syn.first_breaks_s[0]), syn.gather.sampling_rate_hz
+    )
+    snr_dead = estimate_local_snr_db(
+        syn.gather.traces[1], 0.03, syn.gather.sampling_rate_hz
+    )
+    assert snr_live > 10.0
+    assert np.isnan(snr_dead)
+
+
+def test_sample_segy_consistency_with_hybrid_ensemble() -> None:
+    """Hybrid ensemble must produce monotonic, consistent picks on bundled sample SEG-Y."""
+    gather = read_seismic_file(SAMPLE_SEGY_PATH)
+    res = pick_gather_ensemble(gather)
+
+    assert res.qc.dead_indices == (11,)
+    assert res.flagged_reasons[11] == "dead_channel"
+    assert res.n_picked == 23
+
+    valid_idx = np.flatnonzero(res.valid_mask)
+    order = valid_idx[np.argsort(gather.offsets_m[valid_idx])]
+    sorted_times = res.pick_times_s[order]
+    sorted_offsets = gather.offsets_m[order]
+
+    # Strict offset-time monotonicity
+    assert np.all(np.diff(sorted_times) >= -1e-6)
+
+    # Plausible bulk apparent P-wave velocity across the spread (300 - 3500 m/s)
+    total_dx = float(sorted_offsets[-1] - sorted_offsets[0])
+    total_dt = float(sorted_times[-1] - sorted_times[0])
+    assert total_dt > 0.0
+    bulk_velocity = total_dx / total_dt
+    assert 400.0 <= bulk_velocity <= 2500.0
+
+    # High overall confidence on clean 15 dB sample gather
+    assert float(np.mean(res.confidence_scores[valid_idx])) >= 0.65

@@ -70,9 +70,11 @@ data/raw/*
 !data/sample/*.segy
 !data/sample/*.sg2
 
-# Trained ML model binaries & checkpoints
+# Trained ML model binaries & checkpoints (allow lightweight shipped LightGBM artifact <5 MB)
 models/*
 !models/.gitkeep
+!models/first_break_lgbm.txt
+!models/first_break_lgbm.meta.json
 *.pkl
 *.joblib
 *.onnx

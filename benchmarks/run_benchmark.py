@@ -1,13 +1,18 @@
-"""Reproducible SNR benchmark evaluating classic STA/LTA and AIC first-break pickers.
+"""Reproducible SNR benchmark comparing STA/LTA, AIC, LightGBM, and Hybrid+Physics Ensemble.
 
-Evaluates MAE (ms), RMSE (ms), and within-2 ms accuracy across three realistic SNR buckets:
+Evaluates MAE (ms), RMSE (ms), and within-2 ms accuracy on a fixed held-out test set
+(`seed=42`, strictly disjoint from LightGBM `train_seed=100` / `val_seed=200`) across:
 - 2-5 dB (low SNR)
 - 5-10 dB (medium SNR)
 - 10-20 dB (high SNR)
 
+Also reports:
+- Causal (`zero_phase=False`) vs Zero-Phase (`zero_phase=True`) filter bias & accuracy comparison
+- End-to-end consistency verification on `data/sample/sample_refraction_24ch.sgy`
+
 Usage:
     python benchmarks/run_benchmark.py
-    python benchmarks/run_benchmark.py --gathers-per-bucket 20 --seed 42
+    python benchmarks/run_benchmark.py --gathers-per-bucket 12 --seed 42
 """
 
 from __future__ import annotations
@@ -19,22 +24,37 @@ from pathlib import Path
 
 import numpy as np
 
+from stratascan.io.reader import read_seismic_file
 from stratascan.io.synthetic import (
     LayerModel,
     SyntheticConfig,
+    SyntheticGather,
     WaveletType,
     generate_synthetic_gather,
 )
 from stratascan.logging import configure_logging
 from stratascan.picking.aic import AICConfig, pick_gather_aic
+from stratascan.picking.ensemble import EnsembleConfig, pick_gather_ensemble
+from stratascan.picking.features import preprocess_dual_phase
+from stratascan.picking.ml_picker import (
+    DEFAULT_MODEL_PATH,
+    LightGBMFirstBreakPicker,
+    MLPickerConfig,
+)
 from stratascan.picking.sta_lta import STALTAConfig, pick_gather_sta_lta
-from stratascan.preprocessing.filters import PreprocessingConfig, preprocess_gather
+from stratascan.preprocessing.filters import PreprocessingConfig
 
 SNR_BUCKETS: tuple[tuple[str, float, float], ...] = (
     ("2-5 dB", 2.0, 5.0),
     ("5-10 dB", 5.0, 10.0),
     ("10-20 dB", 10.0, 20.0),
 )
+
+SAMPLE_SEGY_PATH = (
+    Path(__file__).resolve().parents[1] / "data" / "sample" / "sample_refraction_24ch.sgy"
+)
+
+METHODS: tuple[str, ...] = ("STA/LTA", "AIC", "LightGBM", "Hybrid+Physics")
 
 
 @dataclass(frozen=True)
@@ -48,6 +68,37 @@ class BenchmarkRow:
     rmse_ms: float
     within_2ms_pct: float
     pick_rate_pct: float
+
+
+@dataclass(frozen=True)
+class FilterComparisonRow:
+    """Overall causal (`zero_phase=False`) vs zero-phase (`zero_phase=True`) filter comparison."""
+
+    filter_mode: str
+    method: str
+    n_traces: int
+    signed_bias_ms: float
+    mae_ms: float
+    rmse_ms: float
+    within_2ms_pct: float
+
+
+@dataclass(frozen=True)
+class SampleConsistencyReport:
+    """Consistency verification summary on `data/sample/sample_refraction_24ch.sgy`."""
+
+    file_path: str
+    n_traces: int
+    n_picked: int
+    dead_trace_indices: tuple[int, ...]
+    corrupted_trace_indices: tuple[int, ...]
+    is_monotonic: bool
+    min_pick_ms: float
+    max_pick_ms: float
+    mean_confidence: float
+    high_count: int
+    medium_count: int
+    low_count: int
 
 
 def _evaluate_errors(
@@ -71,54 +122,50 @@ def _evaluate_errors(
         )
 
     abs_err = np.abs(np.asarray(errors_ms, dtype=np.float64))
-    mae_ms = float(np.mean(abs_err))
-    rmse_ms = float(np.sqrt(np.mean(abs_err * abs_err)))
-    within_2ms_pct = float(100.0 * np.mean(abs_err <= 2.0))
-
     return BenchmarkRow(
         snr_bucket=snr_bucket,
         method=method,
         n_traces=n_picked,
-        mae_ms=mae_ms,
-        rmse_ms=rmse_ms,
-        within_2ms_pct=within_2ms_pct,
+        mae_ms=float(np.mean(abs_err)),
+        rmse_ms=float(np.sqrt(np.mean(abs_err * abs_err))),
+        within_2ms_pct=float(100.0 * np.mean(abs_err <= 2.0)),
         pick_rate_pct=pick_rate_pct,
     )
 
 
-def run_benchmark(
+def _evaluate_filter_row(
+    filter_mode: str,
+    method: str,
+    errors_ms: list[float],
+) -> FilterComparisonRow:
+    """Summarize signed bias, MAE, RMSE, and ±2 ms accuracy for filter-mode comparison."""
+    arr = np.asarray(errors_ms, dtype=np.float64)
+    abs_err = np.abs(arr)
+    return FilterComparisonRow(
+        filter_mode=filter_mode,
+        method=method,
+        n_traces=int(arr.size),
+        signed_bias_ms=float(np.mean(arr)),
+        mae_ms=float(np.mean(abs_err)),
+        rmse_ms=float(np.sqrt(np.mean(abs_err * abs_err))),
+        within_2ms_pct=float(100.0 * np.mean(abs_err <= 2.0)),
+    )
+
+
+def _generate_benchmark_suite(
     *,
-    gathers_per_bucket: int = 12,
-    n_traces: int = 24,
-    seed: int = 42,
-) -> list[BenchmarkRow]:
-    """Run reproducible synthetic benchmark for STA/LTA and AIC across all SNR buckets."""
+    gathers_per_bucket: int,
+    n_traces: int,
+    seed: int,
+) -> list[tuple[str, list[SyntheticGather]]]:
+    """Generate exact Phase 2/3 held-out benchmark gathers across the 3 SNR buckets."""
     rng = np.random.default_rng(seed)
     wavelets: tuple[WaveletType, ...] = ("ricker", "minimum_phase")
-
-    prep_cfg = PreprocessingConfig(
-        detrend_mode="linear",
-        notch_freq_hz=50.0,
-        notch_harmonics=(1, 3),
-        notch_method="harmonic",
-        bandpass_low_hz=15.0,
-        bandpass_high_hz=180.0,
-        bandpass_order=2,
-        zero_phase=True,
-        normalization="peak",
-    )
-    sta_lta_cfg = STALTAConfig()
-    aic_cfg = AICConfig()
-
-    rows: list[BenchmarkRow] = []
-    all_errors: dict[str, list[float]] = {"STA/LTA": [], "AIC": []}
-    total_healthy_overall = 0
+    suite: list[tuple[str, list[SyntheticGather]]] = []
 
     for bucket_idx, (bucket_label, snr_low, snr_high) in enumerate(SNR_BUCKETS):
         snr_targets = np.linspace(snr_low, snr_high, num=gathers_per_bucket)
-        bucket_errors: dict[str, list[float]] = {"STA/LTA": [], "AIC": []}
-        bucket_healthy = 0
-
+        gathers: list[SyntheticGather] = []
         for g_idx in range(gathers_per_bucket):
             wavelet = wavelets[(bucket_idx + g_idx) % len(wavelets)]
             v1 = float(rng.uniform(350.0, 550.0))
@@ -147,13 +194,72 @@ def run_benchmark(
                 corrupted_trace_probability=0.04,
                 seed=int(seed + bucket_idx * 1000 + g_idx),
             )
-            syn = generate_synthetic_gather(syn_cfg)
-            prep = preprocess_gather(syn.gather, config=prep_cfg)
+            gathers.append(generate_synthetic_gather(syn_cfg))
+        suite.append((bucket_label, gathers))
 
-            sta_res = pick_gather_sta_lta(
-                prep.gather, config=sta_lta_cfg, valid_mask=prep.qc.valid_mask
+    return suite
+
+
+def run_benchmark(
+    *,
+    gathers_per_bucket: int = 12,
+    n_traces: int = 24,
+    seed: int = 42,
+    model_path: Path = DEFAULT_MODEL_PATH,
+) -> tuple[list[BenchmarkRow], list[FilterComparisonRow]]:
+    """Run reproducible benchmark across SNR buckets and causal vs zero-phase filters."""
+    prep_cfg = PreprocessingConfig(
+        detrend_mode="linear",
+        notch_freq_hz=50.0,
+        notch_harmonics=(1, 3),
+        notch_method="harmonic",
+        bandpass_low_hz=15.0,
+        bandpass_high_hz=180.0,
+        bandpass_order=2,
+        zero_phase=True,
+        normalization="peak",
+    )
+    sta_lta_cfg = STALTAConfig()
+    aic_cfg = AICConfig()
+    ml_picker = LightGBMFirstBreakPicker(MLPickerConfig(model_path=model_path))
+    ens_cfg = EnsembleConfig(
+        prep_config=prep_cfg,
+        sta_lta_config=sta_lta_cfg,
+        aic_config=aic_cfg,
+        ml_config=MLPickerConfig(model_path=model_path),
+    )
+
+    suite = _generate_benchmark_suite(
+        gathers_per_bucket=gathers_per_bucket,
+        n_traces=n_traces,
+        seed=seed,
+    )
+
+    rows: list[BenchmarkRow] = []
+    all_errors: dict[str, list[float]] = {m: [] for m in METHODS}
+    causal_errors: dict[str, list[float]] = {"STA/LTA": [], "AIC": []}
+    zp_errors: dict[str, list[float]] = {"STA/LTA": [], "AIC": []}
+    total_healthy_overall = 0
+
+    for bucket_label, gathers in suite:
+        bucket_errors: dict[str, list[float]] = {m: [] for m in METHODS}
+        bucket_healthy = 0
+
+        for syn in gathers:
+            prep_causal, prep_zp = preprocess_dual_phase(syn.gather, prep_cfg)
+            qc_mask = prep_zp.qc.valid_mask
+
+            sta_zp = pick_gather_sta_lta(prep_zp.gather, config=sta_lta_cfg, valid_mask=qc_mask)
+            aic_zp = pick_gather_aic(prep_zp.gather, config=aic_cfg, valid_mask=qc_mask)
+            sta_c = pick_gather_sta_lta(prep_causal.gather, config=sta_lta_cfg, valid_mask=qc_mask)
+            aic_c = pick_gather_aic(prep_causal.gather, config=aic_cfg, valid_mask=qc_mask)
+            ml_res = ml_picker.pick_gather(
+                syn.gather,
+                prep_causal=prep_causal,
+                prep_zero_phase=prep_zp,
+                valid_mask=qc_mask,
             )
-            aic_res = pick_gather_aic(prep.gather, config=aic_cfg, valid_mask=prep.qc.valid_mask)
+            ens_res = pick_gather_ensemble(syn.gather, config=ens_cfg, ml_picker=ml_picker)
 
             faulty_gt = set(syn.dead_trace_indices) | set(syn.corrupted_trace_indices)
             for tr_idx in range(syn.gather.n_traces):
@@ -163,17 +269,40 @@ def run_benchmark(
                 total_healthy_overall += 1
                 truth_s = float(syn.first_breaks_s[tr_idx])
 
-                if sta_res.valid_mask[tr_idx] and np.isfinite(sta_res.pick_times_s[tr_idx]):
-                    err_ms = (float(sta_res.pick_times_s[tr_idx]) - truth_s) * 1000.0
-                    bucket_errors["STA/LTA"].append(err_ms)
-                    all_errors["STA/LTA"].append(err_ms)
+                method_preds = (
+                    ("STA/LTA", sta_zp.valid_mask[tr_idx], sta_zp.pick_times_s[tr_idx]),
+                    ("AIC", aic_zp.valid_mask[tr_idx], aic_zp.pick_times_s[tr_idx]),
+                    (
+                        "LightGBM",
+                        ml_res.picks.valid_mask[tr_idx],
+                        ml_res.picks.pick_times_s[tr_idx],
+                    ),
+                    ("Hybrid+Physics", ens_res.valid_mask[tr_idx], ens_res.pick_times_s[tr_idx]),
+                )
+                for name, ok, pred_t in method_preds:
+                    if bool(ok) and np.isfinite(pred_t):
+                        err_ms = (float(pred_t) - truth_s) * 1000.0
+                        bucket_errors[name].append(err_ms)
+                        all_errors[name].append(err_ms)
 
-                if aic_res.valid_mask[tr_idx] and np.isfinite(aic_res.pick_times_s[tr_idx]):
-                    err_ms = (float(aic_res.pick_times_s[tr_idx]) - truth_s) * 1000.0
-                    bucket_errors["AIC"].append(err_ms)
-                    all_errors["AIC"].append(err_ms)
+                if bool(sta_zp.valid_mask[tr_idx]) and np.isfinite(sta_zp.pick_times_s[tr_idx]):
+                    zp_errors["STA/LTA"].append(
+                        (float(sta_zp.pick_times_s[tr_idx]) - truth_s) * 1000.0
+                    )
+                if bool(aic_zp.valid_mask[tr_idx]) and np.isfinite(aic_zp.pick_times_s[tr_idx]):
+                    zp_errors["AIC"].append(
+                        (float(aic_zp.pick_times_s[tr_idx]) - truth_s) * 1000.0
+                    )
+                if bool(sta_c.valid_mask[tr_idx]) and np.isfinite(sta_c.pick_times_s[tr_idx]):
+                    causal_errors["STA/LTA"].append(
+                        (float(sta_c.pick_times_s[tr_idx]) - truth_s) * 1000.0
+                    )
+                if bool(aic_c.valid_mask[tr_idx]) and np.isfinite(aic_c.pick_times_s[tr_idx]):
+                    causal_errors["AIC"].append(
+                        (float(aic_c.pick_times_s[tr_idx]) - truth_s) * 1000.0
+                    )
 
-        for method in ("STA/LTA", "AIC"):
+        for method in METHODS:
             rows.append(
                 _evaluate_errors(
                     snr_bucket=bucket_label,
@@ -183,7 +312,7 @@ def run_benchmark(
                 )
             )
 
-    for method in ("STA/LTA", "AIC"):
+    for method in METHODS:
         rows.append(
             _evaluate_errors(
                 snr_bucket="Overall",
@@ -193,11 +322,54 @@ def run_benchmark(
             )
         )
 
-    return rows
+    filter_rows = [
+        _evaluate_filter_row("Causal (zero_phase=False)", "STA/LTA", causal_errors["STA/LTA"]),
+        _evaluate_filter_row("Zero-Phase (zero_phase=True)", "STA/LTA", zp_errors["STA/LTA"]),
+        _evaluate_filter_row("Causal (zero_phase=False)", "AIC", causal_errors["AIC"]),
+        _evaluate_filter_row("Zero-Phase (zero_phase=True)", "AIC", zp_errors["AIC"]),
+        _evaluate_filter_row(
+            "Dual-Phase (Causal + Zero-Phase)", "LightGBM", all_errors["LightGBM"]
+        ),
+        _evaluate_filter_row(
+            "Dual-Phase + Physics", "Hybrid+Physics", all_errors["Hybrid+Physics"]
+        ),
+    ]
+    return rows, filter_rows
+
+
+def run_sample_consistency_check(
+    sample_path: Path = SAMPLE_SEGY_PATH,
+    model_path: Path = DEFAULT_MODEL_PATH,
+) -> SampleConsistencyReport:
+    """Run end-to-end Hybrid+Physics consistency check on bundled sample SEG-Y file."""
+    gather = read_seismic_file(sample_path)
+    picker = LightGBMFirstBreakPicker(MLPickerConfig(model_path=model_path))
+    res = pick_gather_ensemble(gather, ml_picker=picker)
+
+    valid_idx = np.flatnonzero(res.valid_mask)
+    order = valid_idx[np.argsort(gather.offsets_m[valid_idx])]
+    sorted_picks = res.pick_times_s[order]
+    is_monotonic = bool(np.all(np.diff(sorted_picks) >= -1e-6)) if sorted_picks.size > 1 else True
+
+    levels = res.confidence_levels
+    return SampleConsistencyReport(
+        file_path=str(sample_path),
+        n_traces=gather.n_traces,
+        n_picked=res.n_picked,
+        dead_trace_indices=res.qc.dead_indices,
+        corrupted_trace_indices=res.qc.corrupted_indices,
+        is_monotonic=is_monotonic,
+        min_pick_ms=float(np.min(sorted_picks) * 1000.0) if sorted_picks.size else float("nan"),
+        max_pick_ms=float(np.max(sorted_picks) * 1000.0) if sorted_picks.size else float("nan"),
+        mean_confidence=float(np.mean(res.confidence_scores[valid_idx])) if valid_idx.size else 0.0,
+        high_count=sum(1 for lv in levels if lv == "high"),
+        medium_count=sum(1 for lv in levels if lv == "medium"),
+        low_count=sum(1 for lv in levels if lv == "low"),
+    )
 
 
 def format_markdown_table(rows: list[BenchmarkRow]) -> str:
-    """Format benchmark rows as a clean GitHub-flavored Markdown table."""
+    """Format SNR benchmark rows as a GitHub-flavored Markdown table."""
     header = (
         "| SNR Bucket | Method | Traces | MAE (ms) | RMSE (ms) "
         "| Within ±2 ms (%) | Pick Rate (%) |"
@@ -214,10 +386,28 @@ def format_markdown_table(rows: list[BenchmarkRow]) -> str:
     return "\n".join(lines)
 
 
+def format_filter_comparison_table(rows: list[FilterComparisonRow]) -> str:
+    """Format causal vs zero-phase filter comparison rows as Markdown."""
+    header = (
+        "| Filter Mode | Method | Traces | Signed Bias (ms) | MAE (ms) "
+        "| RMSE (ms) | Within ±2 ms (%) |"
+    )
+    lines = [
+        header,
+        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for r in rows:
+        lines.append(
+            f"| {r.filter_mode} | {r.method} | {r.n_traces} | {r.signed_bias_ms:+.2f} | "
+            f"{r.mae_ms:.2f} | {r.rmse_ms:.2f} | {r.within_2ms_pct:.1f}% |"
+        )
+    return "\n".join(lines)
+
+
 def main() -> None:
-    """CLI entrypoint for reproducible Phase 2 baseline benchmarking."""
+    """CLI entrypoint for reproducible Phase 3 benchmark & sample consistency verification."""
     parser = argparse.ArgumentParser(
-        description="Benchmark classic STA/LTA and AIC first-break pickers across SNR buckets."
+        description="Benchmark STA/LTA, AIC, LightGBM, and Hybrid+Physics across SNR buckets."
     )
     parser.add_argument(
         "--gathers-per-bucket",
@@ -229,7 +419,13 @@ def main() -> None:
         "--seed",
         type=int,
         default=42,
-        help="Master random seed for deterministic reproduction (default: 42).",
+        help="Master random seed for held-out test reproduction (default: 42).",
+    )
+    parser.add_argument(
+        "--model-path",
+        type=Path,
+        default=DEFAULT_MODEL_PATH,
+        help="Path to trained LightGBM model text file.",
     )
     parser.add_argument(
         "--json-out",
@@ -240,21 +436,46 @@ def main() -> None:
     args = parser.parse_args()
 
     configure_logging(level="WARNING", log_format="console")
-    rows = run_benchmark(gathers_per_bucket=args.gathers_per_bucket, seed=args.seed)
+    rows, filter_rows = run_benchmark(
+        gathers_per_bucket=args.gathers_per_bucket,
+        seed=args.seed,
+        model_path=args.model_path,
+    )
+    sample_report = run_sample_consistency_check(model_path=args.model_path)
 
     print(
-        f"\nStrataScan Phase 2 Baseline Benchmark "
-        f"(gathers/bucket={args.gathers_per_bucket}, seed={args.seed})\n"
+        f"\nStrataScan Phase 3 Benchmark "
+        f"(gathers/bucket={args.gathers_per_bucket}, test_seed={args.seed}, "
+        f"model={args.model_path.name})\n"
     )
+    print("### 1. SNR Bucket Comparison (STA/LTA vs AIC vs LightGBM vs Hybrid+Physics)\n")
     print(format_markdown_table(rows))
-    print()
+    print("\n### 2. Causal (`zero_phase=False`) vs Zero-Phase (`zero_phase=True`) Filter Impact\n")
+    print(format_filter_comparison_table(filter_rows))
+    print("\n### 3. Sample SEG-Y Consistency Check (`data/sample/sample_refraction_24ch.sgy`)\n")
+    print(
+        f"- Traces: {sample_report.n_traces} | Picked: {sample_report.n_picked} | "
+        f"Dead: {sample_report.dead_trace_indices} | "
+        f"Corrupted: {sample_report.corrupted_trace_indices}"
+    )
+    print(
+        f"- Offset-Time Monotonicity: {'PASS' if sample_report.is_monotonic else 'FAIL'} | "
+        f"Pick Range: {sample_report.min_pick_ms:.2f}–{sample_report.max_pick_ms:.2f} ms"
+    )
+    print(
+        f"- Mean Confidence: {sample_report.mean_confidence:.3f} | "
+        f"Levels -> high={sample_report.high_count}, "
+        f"medium={sample_report.medium_count}, low={sample_report.low_count}\n"
+    )
 
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(
-            json.dumps([asdict(r) for r in rows], indent=2) + "\n",
-            encoding="utf-8",
-        )
+        payload = {
+            "snr_benchmark": [asdict(r) for r in rows],
+            "filter_comparison": [asdict(r) for r in filter_rows],
+            "sample_consistency": asdict(sample_report),
+        }
+        args.json_out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":
