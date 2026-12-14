@@ -85,16 +85,49 @@ def test_pick_endpoint_multipart_segy_upload_and_synthetic(client: TestClient) -
     assert body["file_format"] == "SEGY"
     assert body["n_traces"] == 24
 
-    # Synthetic JSON mode
+    # Synthetic JSON mode with custom SH velocity profile and explicit dead channels
     syn_resp = client.post(
         "/api/v1/pick",
         json={
             "source": "synthetic",
-            "synthetic": {"n_traces": 16, "snr_db": 15.0, "seed": 999},
+            "synthetic": {
+                "n_traces": 16,
+                "snr_db": 15.0,
+                "record_length_s": 0.30,
+                "velocities_m_s": [180.0, 360.0, 720.0],
+                "thicknesses_m": [4.0, 8.0],
+                "dead_trace_indices": [4, 12],
+                "seed": 999,
+            },
+            "muted_traces": [2],
+            "manual_overrides_ms": {"2": 25.0, "3": 30.0},
         },
     )
     assert syn_resp.status_code == 200
-    assert syn_resp.json()["n_traces"] == 16
+    syn_body = syn_resp.json()
+    assert syn_body["n_traces"] == 16
+    assert syn_body["dead_trace_indices"] == [4, 12]
+    assert syn_body["muted_trace_indices"] == [2]
+    # Muted trace takes precedence over manual override
+    assert syn_body["picks"][2]["is_muted"] is True
+    assert syn_body["picks"][2]["is_manual_override"] is False
+    assert syn_body["picks"][2]["final_pick_ms"] is None
+    assert syn_body["picks"][2]["flagged_reason"] == "manual_muted"
+    assert syn_body["picks"][3]["is_manual_override"] is True
+    assert syn_body["picks"][3]["final_pick_ms"] == pytest.approx(30.0)
+
+    # Validation error when velocities_m_s and thicknesses_m lengths mismatch
+    bad_syn = client.post(
+        "/api/v1/pick",
+        json={
+            "source": "synthetic",
+            "synthetic": {
+                "velocities_m_s": [200.0, 500.0],
+                "thicknesses_m": [4.0, 8.0],
+            },
+        },
+    )
+    assert bad_syn.status_code == 422
 
 
 def test_spectrum_endpoint_fft_and_stft(client: TestClient) -> None:

@@ -7,6 +7,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
@@ -104,7 +105,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         payload = ErrorResponse(
             error_code="validation_error",
             message="Request payload failed schema validation.",
-            details=exc.errors(),
+            details=jsonable_encoder(exc.errors()),
             request_id=_request_id_of(request),
         )
         return JSONResponse(status_code=422, content=payload.model_dump())
@@ -117,7 +118,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         payload = ErrorResponse(
             error_code="validation_error",
             message="Input failed Pydantic schema validation.",
-            details=exc.errors(),
+            details=jsonable_encoder(exc.errors()),
             request_id=_request_id_of(request),
         )
         return JSONResponse(status_code=422, content=payload.model_dump())

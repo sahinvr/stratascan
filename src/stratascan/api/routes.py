@@ -36,7 +36,7 @@ from stratascan.io.reader import (
     detect_seismic_format,
     read_seismic_file,
 )
-from stratascan.io.synthetic import SyntheticConfig, generate_synthetic_gather
+from stratascan.io.synthetic import LayerModel, SyntheticConfig, generate_synthetic_gather
 from stratascan.modeling.refraction import (
     RefractionConfig,
     estimate_vs_from_vp,
@@ -95,6 +95,18 @@ def _load_gather_from_source(
         gather = read_seismic_file(sample_path, max_file_size_mb=float(settings.max_upload_mb))
         return gather, sample_path.name
 
+    layer_model = (
+        LayerModel(
+            velocities_m_s=tuple(synthetic.velocities_m_s),
+            thicknesses_m=tuple(synthetic.thicknesses_m or ()),
+        )
+        if synthetic.velocities_m_s is not None
+        else LayerModel()
+    )
+    dead_indices = (
+        tuple(synthetic.dead_trace_indices) if synthetic.dead_trace_indices is not None else None
+    )
+
     syn = generate_synthetic_gather(
         SyntheticConfig(
             n_traces=synthetic.n_traces,
@@ -102,12 +114,14 @@ def _load_gather_from_source(
             receiver_spacing_m=synthetic.receiver_spacing_m,
             sampling_rate_hz=synthetic.sampling_rate_hz,
             record_length_s=synthetic.record_length_s,
+            layer_model=layer_model,
             snr_db=synthetic.snr_db,
             wavelet_type=synthetic.wavelet_type,
             dominant_freq_hz=synthetic.dominant_freq_hz,
             add_mains_hum=synthetic.add_mains_hum,
             mains_hum_ratio=synthetic.mains_hum_ratio,
             apply_far_offset_attenuation=synthetic.apply_far_offset_attenuation,
+            dead_trace_indices=dead_indices,
             seed=synthetic.seed,
         )
     )
@@ -305,7 +319,15 @@ async def pick_first_breaks(request: Request) -> PickResponse:
         ml_picker=picker,
     )
 
-    # Validate manual overrides indices and bounds
+    # Validate muted_traces and manual_overrides_ms indices and bounds
+    muted_set: set[int] = set()
+    for tr_idx in opts.muted_traces:
+        if tr_idx < 0 or tr_idx >= gather.n_traces:
+            raise ValueError(
+                f"Muted trace index {tr_idx} out of range [0, {gather.n_traces - 1}]."
+            )
+        muted_set.add(tr_idx)
+
     max_time_ms = gather.duration_s * 1000.0
     for tr_idx, ov_ms in opts.manual_overrides_ms.items():
         if tr_idx < 0 or tr_idx >= gather.n_traces:
@@ -320,12 +342,18 @@ async def pick_first_breaks(request: Request) -> PickResponse:
 
     items: list[TracePickItem] = []
     for i in range(gather.n_traces):
-        is_override = i in opts.manual_overrides_ms
-        if is_override:
-            final_ms: float | None = float(opts.manual_overrides_ms[i])
+        is_muted = i in muted_set
+        is_override = (i in opts.manual_overrides_ms) and not is_muted
+        if is_muted:
+            final_ms: float | None = None
+            conf_score = 0.0
+            conf_level = "low"
+            reason: str | None = "manual_muted"
+        elif is_override:
+            final_ms = float(opts.manual_overrides_ms[i])
             conf_score = 1.0
             conf_level = "high"
-            reason: str | None = "manual_hil_override"
+            reason = "manual_hil_override"
         else:
             raw_final = float(ens_res.pick_times_s[i])
             final_ms = (raw_final * 1000.0) if np.isfinite(raw_final) else None
@@ -351,6 +379,7 @@ async def pick_first_breaks(request: Request) -> PickResponse:
                 local_snr_db=_finite_or_none(float(ens_res.local_snr_db[i])),
                 physics_residual_ms=_finite_or_none(float(ens_res.physics_residuals_ms[i])),
                 is_manual_override=is_override,
+                is_muted=is_muted,
             )
         )
 
@@ -372,6 +401,7 @@ async def pick_first_breaks(request: Request) -> PickResponse:
         offsets_m=[_finite_or_none(float(x)) for x in gather.offsets_m],
         dead_trace_indices=list(ens_res.qc.dead_indices),
         corrupted_trace_indices=list(ens_res.qc.corrupted_indices),
+        muted_trace_indices=sorted(muted_set),
         picks=items,
         warnings=list(gather.warnings),
         raw_traces=raw_traces_out,

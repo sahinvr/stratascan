@@ -87,12 +87,16 @@ module = [
     "matplotlib.*",
     "obspy",
     "obspy.*",
+    "pandas",
+    "pandas.*",
     "plotly",
     "plotly.*",
     "scipy",
     "scipy.*",
     "sklearn",
     "sklearn.*",
+    "streamlit",
+    "streamlit.*",
 ]
 ignore_missing_imports = true
 

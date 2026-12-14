@@ -310,13 +310,13 @@ def plot_seismic_gather(
             )
 
     fig.update_layout(
-        title=cfg.title,
+        title=dict(text=cfg.title, y=0.98, yanchor="top"),
         xaxis_title=x_label,
         yaxis_title="Time (ms)",
         yaxis=dict(range=[t_max_ms, t_min_ms]),  # t=0 at top, increasing downward
         template="plotly_white",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0.0),
-        margin=dict(l=60, r=40, t=80, b=50),
+        legend=dict(orientation="h", yanchor="top", y=-0.14, xanchor="left", x=0.0),
+        margin=dict(l=60, r=40, t=55, b=85),
     )
     return fig
 
@@ -505,16 +505,26 @@ def plot_single_trace_xai(
         if pick_ms is None or not np.isfinite(pick_ms):
             continue
         for row_i in (1, 2, 3, 4):
-            fig.add_vline(
-                x=pick_ms,
-                line_color=color,
-                line_dash=dash,
-                line_width=2.0 if dash == "solid" else 1.2,
-                annotation_text=label if row_i == 1 else None,
-                annotation_position="top right",
-                row=row_i,
-                col=1,
-            )
+            if row_i == 1:
+                fig.add_vline(
+                    x=pick_ms,
+                    line_color=color,
+                    line_dash=dash,
+                    line_width=2.0 if dash == "solid" else 1.2,
+                    annotation_text=label,
+                    annotation_position="top right",
+                    row=row_i,
+                    col=1,
+                )
+            else:
+                fig.add_vline(
+                    x=pick_ms,
+                    line_color=color,
+                    line_dash=dash,
+                    line_width=2.0 if dash == "solid" else 1.2,
+                    row=row_i,
+                    col=1,
+                )
 
     fig.update_yaxes(title_text="Amp", row=1, col=1)
     fig.update_yaxes(title_text="Freq (Hz)", row=2, col=1)
@@ -522,10 +532,10 @@ def plot_single_trace_xai(
     fig.update_yaxes(title_text="Norm", row=4, col=1)
     fig.update_xaxes(title_text="Time (ms)", row=4, col=1)
     fig.update_layout(
-        height=760,
+        height=780,
         template="plotly_white",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0.0),
-        margin=dict(l=60, r=30, t=70, b=50),
+        legend=dict(orientation="h", yanchor="top", y=-0.08, xanchor="left", x=0.0),
+        margin=dict(l=60, r=30, t=55, b=80),
     )
     return fig
 

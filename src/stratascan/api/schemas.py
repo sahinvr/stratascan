@@ -81,7 +81,32 @@ class SyntheticPresetParams(BaseModel):
     add_mains_hum: bool = True
     mains_hum_ratio: float = Field(default=0.12, ge=0.0, le=1.0)
     apply_far_offset_attenuation: bool = True
+    velocities_m_s: list[float] | None = None
+    thicknesses_m: list[float] | None = None
+    dead_trace_indices: list[int] | None = None
     seed: int = Field(default=2026)
+
+    @model_validator(mode="after")
+    def _validate_layer_profile(self) -> SyntheticPresetParams:
+        if (self.velocities_m_s is None) != (self.thicknesses_m is None):
+            raise ValueError("velocities_m_s and thicknesses_m must be provided together.")
+        if self.velocities_m_s is not None and self.thicknesses_m is not None:
+            if len(self.velocities_m_s) < 1:
+                raise ValueError("velocities_m_s must contain at least one velocity.")
+            if len(self.thicknesses_m) != len(self.velocities_m_s) - 1:
+                raise ValueError("thicknesses_m length must equal len(velocities_m_s) - 1.")
+            if any(v <= 0.0 for v in self.velocities_m_s):
+                raise ValueError("All velocities_m_s must be strictly positive.")
+            if any(h <= 0.0 for h in self.thicknesses_m):
+                raise ValueError("All thicknesses_m must be strictly positive.")
+            for i in range(1, len(self.velocities_m_s)):
+                if self.velocities_m_s[i] <= self.velocities_m_s[i - 1]:
+                    raise ValueError("velocities_m_s must be strictly increasing.")
+        if self.dead_trace_indices is not None and any(
+            idx < 0 or idx >= self.n_traces for idx in self.dead_trace_indices
+        ):
+            raise ValueError(f"dead_trace_indices must lie in [0, {self.n_traces - 1}].")
+        return self
 
 
 class PickRequest(BaseModel):
@@ -93,6 +118,7 @@ class PickRequest(BaseModel):
     synthetic: SyntheticPresetParams = Field(default_factory=SyntheticPresetParams)
     filters: FilterParams = Field(default_factory=FilterParams)
     manual_overrides_ms: dict[int, float] = Field(default_factory=dict)
+    muted_traces: list[int] = Field(default_factory=list)
     include_waveforms: bool = False
 
 
@@ -113,6 +139,7 @@ class TracePickItem(BaseModel):
     local_snr_db: float | None = None
     physics_residual_ms: float | None = None
     is_manual_override: bool = False
+    is_muted: bool = False
 
 
 class PickResponse(BaseModel):
@@ -128,6 +155,7 @@ class PickResponse(BaseModel):
     offsets_m: list[float | None]
     dead_trace_indices: list[int]
     corrupted_trace_indices: list[int]
+    muted_trace_indices: list[int] = Field(default_factory=list)
     picks: list[TracePickItem]
     warnings: list[str]
     raw_traces: list[list[float]] | None = None
