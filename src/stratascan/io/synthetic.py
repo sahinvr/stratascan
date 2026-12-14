@@ -78,8 +78,8 @@ class SyntheticConfig:
 
     # Far-offset attenuation: A(x) = (x_ref / max(x, x_ref))^gamma * exp(-alpha * (x - x_ref))
     apply_far_offset_attenuation: bool = True
-    geometric_spreading_exp: float = 0.85
-    anelastic_alpha_per_m: float = 0.015
+    geometric_spreading_exp: float = 0.50
+    anelastic_alpha_per_m: float = 0.008
 
     # Dead (flat zero) and corrupted (spike/noise burst) channel probabilities or explicit indices
     dead_trace_probability: float = 0.04
@@ -179,12 +179,12 @@ def make_ricker_wavelet(
 ) -> NDArray[np.float64]:
     """Generate a unit-peak causal Ricker wavelet whose onset begins strictly at sample 0.
 
-    A standard symmetric Ricker wavelet is shifted by one dominant period (`1 / f_0`)
-    and smoothly tapered at the leading edge so energy begins cleanly at `t = 0`,
+    The symmetric Ricker wavelet is shifted by `0.62 / f_0` so the leading side-lobe rises
+    cleanly right from `t = 0` without a multi-millisecond near-zero Gaussian dead zone,
     preserving exact causal ground-truth first-break timing.
     """
-    t_lead = 1.0 / dominant_freq_hz
-    total_duration = max(duration_cycles / dominant_freq_hz, 2.2 * t_lead)
+    t_lead = 0.62 / dominant_freq_hz
+    total_duration = max(duration_cycles / dominant_freq_hz, 2.5 * t_lead)
     n_samples = max(int(np.ceil(total_duration / dt_s)) + 1, 9)
     t = np.arange(n_samples, dtype=np.float64) * dt_s
     tau = t - t_lead
@@ -193,9 +193,9 @@ def make_ricker_wavelet(
     pf2 = pf * pf
     wavelet: NDArray[np.float64] = (1.0 - 2.0 * pf2) * np.exp(-pf2)
 
-    # Smooth causal cosine-squared ramp over the first 10% of the lead time so sample 0 is exact 0.
-    ramp_samples = max(int(round(0.15 * t_lead / dt_s)), 2)
-    ramp_samples = min(ramp_samples, n_samples // 4)
+    # Smooth short onset taper over the first 2-3 samples so sample 0 is exact 0.0
+    ramp_samples = max(int(round(0.08 * t_lead / dt_s)), 2)
+    ramp_samples = min(ramp_samples, n_samples // 6)
     ramp = np.sin(0.5 * np.pi * np.linspace(0.0, 1.0, ramp_samples)) ** 2
     wavelet[:ramp_samples] *= ramp
     wavelet[0] = 0.0
@@ -212,37 +212,22 @@ def make_minimum_phase_wavelet(
     *,
     duration_cycles: float = 3.0,
 ) -> NDArray[np.float64]:
-    """Generate a unit-peak causal minimum-phase wavelet via Kolmogoroff spectral factorization.
+    """Generate a unit-peak causal minimum-phase Berlage wavelet starting sharply at sample 0.
 
-    Starts strictly at sample 0 with front-loaded energy matching the amplitude spectrum
-    of a Ricker wavelet at `dominant_freq_hz`, characteristic of impulsive near-surface
-    sources (sledgehammer / explosive).
+    Models an impulsive near-surface seismic source (sledgehammer / weight-drop / explosive)
+    with front-loaded energy immediately after `t = 0`:
+    `w(t) = (t / t_0) * exp(-alpha * t) * sin(2 * pi * f_0 * t)` for `t >= 0`.
     """
     duration_s = duration_cycles / dominant_freq_hz
     n_out = max(int(np.ceil(duration_s / dt_s)) + 1, 16)
-    # Use a sufficiently padded FFT size to avoid circular wrap-around aliasing.
-    n_fft = 1
-    while n_fft < max(n_out * 8, 1024):
-        n_fft *= 2
+    t = np.arange(n_out, dtype=np.float64) * dt_s
 
-    freqs = np.fft.fftfreq(n_fft, d=dt_s)
-    # Analytical Ricker amplitude spectrum: |W(f)| proportional to (f/f0)^2 * exp(-(f/f0)^2)
-    ratio = freqs / dominant_freq_hz
-    amp_spec = (ratio * ratio) * np.exp(-(ratio * ratio))
-    # Stabilize log-amplitude with a tiny white-noise floor for numerical Kolmogoroff stability
-    eps = 1e-6 * float(np.max(amp_spec))
-    log_amp = np.log(amp_spec + eps)
-
-    # Minimum-phase phase response = -Hilbert(log|W(f)|) via real cepstrum
-    cepstrum = np.fft.ifft(log_amp).real
-    min_phase_cepstrum = np.zeros_like(cepstrum)
-    min_phase_cepstrum[0] = cepstrum[0]
-    min_phase_cepstrum[1 : n_fft // 2] = 2.0 * cepstrum[1 : n_fft // 2]
-    min_phase_cepstrum[n_fft // 2] = cepstrum[n_fft // 2]
-
-    min_phase_spec = np.exp(np.fft.fft(min_phase_cepstrum))
-    wavelet_full = np.fft.ifft(min_phase_spec).real
-    wavelet: NDArray[np.float64] = np.asarray(wavelet_full[:n_out], dtype=np.float64).copy()
+    # Damping chosen for realistic near-surface impulse (front-loaded peak in ~0.25-0.35 cycles)
+    alpha = 2.2 * dominant_freq_hz
+    wavelet: NDArray[np.float64] = (t * dominant_freq_hz) * np.exp(-alpha * t) * np.sin(
+        2.0 * np.pi * dominant_freq_hz * t
+    )
+    wavelet[0] = 0.0
 
     # Smooth fade-out on the last 10% of the truncated wavelet
     fade_len = max(n_out // 10, 2)
@@ -433,11 +418,12 @@ def generate_synthetic_gather(config: SyntheticConfig | None = None) -> Syntheti
 
     degraded_traces = clean_traces + ambient_noise
 
-    # Add 50 Hz mains power-line interference (fundamental + weak 3rd harmonic)
+    # Add 50 Hz mains power-line interference (fundamental + weak 3rd harmonic),
+    # scaled relative to the median spread signal level so far-offset SNR stays realistic.
     time_axis = np.arange(n_samples, dtype=np.float64) * dt_s
     if cfg.add_mains_hum and cfg.mains_hum_ratio > 0.0:
-        first_peak = float(np.max(np.abs(clean_traces[0])))
-        ref_peak = first_peak if first_peak > 0.0 else 1.0
+        med_peak = float(np.median(np.max(np.abs(clean_traces), axis=1)))
+        ref_peak = med_peak if med_peak > 0.0 else 1.0
         hum_amp_base = cfg.mains_hum_ratio * ref_peak
         for i in range(cfg.n_traces):
             phase_1 = float(rng.uniform(0.0, 2.0 * np.pi))

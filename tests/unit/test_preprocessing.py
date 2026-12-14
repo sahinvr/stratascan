@@ -1,0 +1,168 @@
+"""Unit tests for seismic signal preprocessing filters and channel QC detection."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from stratascan.io.synthetic import SyntheticConfig, generate_synthetic_gather
+from stratascan.preprocessing.filters import (
+    PreprocessingConfig,
+    apply_agc,
+    bandpass_filter,
+    detect_faulty_channels,
+    detrend_traces,
+    normalize_peak,
+    notch_filter,
+    preprocess_gather,
+)
+
+
+def test_detrend_removes_dc_and_linear_drift_while_preserving_dead_traces() -> None:
+    """Detrend should eliminate DC offset and linear slope without altering flat dead traces."""
+    n = 400
+    t = np.linspace(0.0, 1.0, n)
+    sig = np.sin(2.0 * np.pi * 10.0 * t)
+    with_dc_and_slope = sig + 5.0 + 3.0 * t
+    traces = np.vstack([with_dc_and_slope, np.zeros(n)])
+
+    dc_removed = detrend_traces(traces, mode="constant")
+    assert abs(float(np.mean(dc_removed[0]))) < 1e-12
+    assert np.all(dc_removed[1] == 0.0)
+
+    linear_removed = detrend_traces(traces, mode="linear")
+    assert abs(float(np.mean(linear_removed[0]))) < 1e-12
+    assert float(np.max(np.abs(linear_removed[0] - sig))) < 0.15
+    assert np.all(linear_removed[1] == 0.0)
+
+
+def test_bandpass_filter_attenuates_out_of_band_and_preserves_causality() -> None:
+    """Causal bandpass should pass in-band energy, reject stopband, and avoid pre-arrival leaks."""
+    fs = 2000.0
+    t = np.arange(1000, dtype=np.float64) / fs
+    in_band = np.sin(2.0 * np.pi * 60.0 * t)
+    low_freq = np.sin(2.0 * np.pi * 3.0 * t)
+    high_freq = np.sin(2.0 * np.pi * 400.0 * t)
+
+    filtered = bandpass_filter(
+        in_band + low_freq + high_freq,
+        sampling_rate_hz=fs,
+        lowcut_hz=20.0,
+        highcut_hz=150.0,
+        order=4,
+        zero_phase=False,
+    )
+    freqs = np.fft.rfftfreq(t.size, d=1.0 / fs)
+    spec = np.abs(np.fft.rfft(filtered))
+    p_60 = spec[int(np.argmin(np.abs(freqs - 60.0)))]
+    p_3 = spec[int(np.argmin(np.abs(freqs - 3.0)))]
+    p_400 = spec[int(np.argmin(np.abs(freqs - 400.0)))]
+    assert p_60 > 10.0 * p_3
+    assert p_60 > 10.0 * p_400
+
+    # Strict causality: impulse at sample 200 must produce zero response before sample 200
+    impulse = np.zeros(500, dtype=np.float64)
+    impulse[200] = 1.0
+    causal_resp = bandpass_filter(
+        impulse, sampling_rate_hz=fs, lowcut_hz=15.0, highcut_hz=180.0, zero_phase=False
+    )
+    assert np.all(causal_resp[:200] == 0.0)
+    assert float(np.max(np.abs(causal_resp[200:]))) > 0.0
+
+
+def test_notch_filter_suppresses_50hz_hum() -> None:
+    """Notch filter at 50 Hz should strongly suppress 50 Hz hum while preserving 90 Hz signal."""
+    fs = 2000.0
+    t = np.arange(1000, dtype=np.float64) / fs
+    raw = np.sin(2.0 * np.pi * 50.0 * t) + np.sin(2.0 * np.pi * 90.0 * t)
+
+    notched = notch_filter(raw, sampling_rate_hz=fs, notch_freq_hz=50.0, quality_factor=25.0)
+    freqs = np.fft.rfftfreq(t.size, d=1.0 / fs)
+    spec_raw = np.abs(np.fft.rfft(raw))
+    spec_out = np.abs(np.fft.rfft(notched))
+
+    idx_50 = int(np.argmin(np.abs(freqs - 50.0)))
+    idx_90 = int(np.argmin(np.abs(freqs - 90.0)))
+    assert spec_out[idx_50] < 0.25 * spec_raw[idx_50]
+    assert spec_out[idx_90] > 0.85 * spec_raw[idx_90]
+
+
+def test_peak_and_agc_normalization() -> None:
+    """Peak normalization scales to unit max; AGC equalizes attenuated late arrivals."""
+    fs = 2000.0
+    t = np.arange(600, dtype=np.float64) / fs
+    tr_loud = 10.0 * np.sin(2.0 * np.pi * 50.0 * t)
+    tr_decay = np.exp(-15.0 * t) * np.sin(2.0 * np.pi * 60.0 * t)
+    tr_dead = np.zeros_like(t)
+    traces = np.vstack([tr_loud, tr_decay, tr_dead])
+
+    peaked = normalize_peak(traces)
+    assert float(np.max(np.abs(peaked[0]))) == pytest.approx(1.0)
+    assert float(np.max(np.abs(peaked[1]))) == pytest.approx(1.0)
+    assert np.all(peaked[2] == 0.0)
+
+    agced = apply_agc(traces, sampling_rate_hz=fs, window_s=0.05)
+    assert np.all(agced[2] == 0.0)
+    # Late portion of decaying trace should be boosted relative to raw peak normalization
+    late_raw_rms = float(np.sqrt(np.mean(peaked[1, 350:] ** 2)))
+    late_agc_rms = float(np.sqrt(np.mean(agced[1, 350:] ** 2)))
+    assert late_agc_rms > 5.0 * late_raw_rms
+
+
+def test_detect_faulty_channels_finds_dead_and_corrupted_without_near_offset_false_positives(
+) -> None:
+    """Channel QC should catch dead and corrupted traces without flagging attenuated near traces."""
+    syn = generate_synthetic_gather(
+        SyntheticConfig(
+            n_traces=24,
+            snr_db=12.0,
+            apply_far_offset_attenuation=True,
+            dead_trace_indices=(4, 19),
+            corrupted_trace_indices=(9,),
+            seed=2026,
+        )
+    )
+    qc = detect_faulty_channels(syn.gather.traces)
+    assert qc.dead_indices == (4, 19)
+    assert qc.corrupted_indices == (9,)
+    assert qc.n_valid == 21
+    assert bool(qc.valid_mask[0]) is True  # Near offset must NOT be falsely flagged
+    assert bool(qc.valid_mask[4]) is False
+    assert bool(qc.valid_mask[9]) is False
+
+
+def test_preprocess_gather_end_to_end() -> None:
+    """preprocess_gather should return filtered, peak-normalized traces with QC report."""
+    syn = generate_synthetic_gather(
+        SyntheticConfig(
+            n_traces=16,
+            snr_db=15.0,
+            add_mains_hum=True,
+            mains_hum_ratio=0.2,
+            dead_trace_indices=(2,),
+            corrupted_trace_indices=(10,),
+            seed=19,
+        )
+    )
+    result = preprocess_gather(syn.gather, PreprocessingConfig(normalization="peak"))
+    assert result.gather.n_traces == 16
+    assert result.qc.dead_indices == (2,)
+    assert result.qc.corrupted_indices == (10,)
+    assert np.all(result.gather.traces[2] == 0.0)
+    assert float(np.max(np.abs(result.gather.traces[0]))) == pytest.approx(1.0)
+    assert result.gather.dead_trace_indices == (2,)
+
+
+def test_preprocessing_config_validation() -> None:
+    """Invalid filter cutoff bounds or parameters should raise ValueError."""
+    with pytest.raises(ValueError, match="bandpass_low_hz"):
+        PreprocessingConfig(bandpass_low_hz=120.0, bandpass_high_hz=80.0)
+
+    with pytest.raises(ValueError, match="bandpass_order"):
+        PreprocessingConfig(bandpass_order=0)
+
+    with pytest.raises(ValueError, match="agc_window_s"):
+        PreprocessingConfig(agc_window_s=-0.01)
+
+    with pytest.raises(ValueError, match="Nyquist"):
+        bandpass_filter(np.ones(100), sampling_rate_hz=200.0, lowcut_hz=10.0, highcut_hz=120.0)
