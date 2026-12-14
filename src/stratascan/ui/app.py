@@ -155,6 +155,7 @@ def _adapt_pick_response_for_viz(
         sampling_rate_hz=fs,
         offsets_m=offsets,
         file_format=fmt,
+        start_time_s=float(pick_resp.get("start_time_s", 0.0)),
         trace_metadata=meta,
         warnings=tuple(pick_resp.get("warnings", [])),
     )
@@ -657,16 +658,20 @@ def main() -> None:
     n_traces = int(active_pick["n_traces"])
     n_samples = int(active_pick["n_samples"])
     fs = float(active_pick["sampling_rate_hz"])
+    start_time_s = float(active_pick.get("start_time_s", 0.0))
+    start_time_ms = float(round(start_time_s * 1000.0, 1))
     max_record_ms = ((n_samples - 1) / fs) * 1000.0
+    end_time_ms = float(round(start_time_ms + max_record_ms, 1))
 
     with st.sidebar:
-        max_rec_round = float(round(max_record_ms, 1))
-        default_t_max = min(350.0, max_rec_round) if max_rec_round > 400.0 else max_rec_round
+        default_t_max = (
+            min(start_time_ms + 350.0, end_time_ms) if max_record_ms > 400.0 else end_time_ms
+        )
         time_win_ms = st.slider(
             t("time_window_label", lang),
-            0.0,
-            max_rec_round,
-            (0.0, default_t_max),
+            start_time_ms,
+            end_time_ms,
+            (start_time_ms, default_t_max),
             5.0,
             key=f"time_win_{source_signature}",
         )
@@ -677,6 +682,16 @@ def main() -> None:
 
     # Pre-compute modeling & TBDY state (for dynamic tab badges & HIL Before -> After delta)
     n_layers_choice = st.session_state.get("model_n_layers", "auto")
+    default_t0_mode = (
+        "fixed_0"
+        if (
+            st.session_state.get("source_mode") == "upload"
+            or st.session_state.get("active_preset") == "real_field"
+        )
+        else "auto"
+    )
+    t0_mode = str(st.session_state.get(f"t0_mode_{source_signature}", default_t0_mode))
+    trigger_delay_val: float | None = 0.0 if t0_mode == "fixed_0" else None
     allow_emp_vs = bool(st.session_state.get("allow_empirical_vs", False))
     emp_ratio = float(st.session_state.get("empirical_vp_vs_ratio", 2.0))
     ze_soft_on = bool(st.session_state.get("cond_ze_soft", False))
@@ -708,6 +723,7 @@ def main() -> None:
                     pick_cache_id,
                     wave_type,
                     n_layers_choice,
+                    trigger_delay_val,
                     allow_emp_vs if wave_type == "P" else False,
                     emp_ratio if (wave_type == "P" and allow_emp_vs) else None,
                     site_id_val,
@@ -747,6 +763,7 @@ def main() -> None:
                     "valid_mask": valid_flags,
                     "wave_type": wave_type,
                     "n_layers": n_layers_choice,
+                    "trigger_delay_s": trigger_delay_val,
                     "allow_empirical_vs": allow_emp_vs if wave_type == "P" else False,
                     "vp_vs_ratio": emp_ratio if (wave_type == "P" and allow_emp_vs) else None,
                 }
@@ -1020,13 +1037,13 @@ def main() -> None:
         default_pick_ms = (
             float(cur_item["final_pick_ms"])
             if cur_item["final_pick_ms"] is not None
-            else min(30.0, max_record_ms)
+            else min(start_time_ms + 30.0, end_time_ms)
         )
         new_pick_ms = ed1.number_input(
             t("manual_pick_ms", lang),
-            min_value=0.0,
-            max_value=float(round(max_record_ms, 2)),
-            value=float(round(default_pick_ms, 2)),
+            min_value=start_time_ms,
+            max_value=end_time_ms,
+            value=float(np.clip(round(default_pick_ms, 2), start_time_ms, end_time_ms)),
             step=0.5,
             key=f"hil_num_{source_signature}_{sel_idx}",
         )
@@ -1127,7 +1144,17 @@ def main() -> None:
             index=layer_opts.index(n_layers_choice),
             key="model_n_layers",
         )
-        if selected_nl != n_layers_choice:
+        t0_opts = ["fixed_0", "auto"]
+        t0_labels = {"fixed_0": t("trigger_fixed_0", lang), "auto": t("trigger_auto", lang)}
+        selected_t0 = cfg_c2.radio(
+            t("trigger_delay_label", lang),
+            options=t0_opts,
+            format_func=lambda k: t0_labels[k],
+            index=t0_opts.index(t0_mode),
+            horizontal=True,
+            key=f"t0_mode_{source_signature}",
+        )
+        if selected_nl != n_layers_choice or selected_t0 != t0_mode:
             st.rerun()
 
         if model_error is not None:

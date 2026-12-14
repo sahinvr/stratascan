@@ -72,6 +72,9 @@ TRANSLATIONS: dict[Language, dict[str, str]] = {
         "spectrum_title": "Raw vs. Processed Average FFT Power Spectrum",
         "xai_trace_title": "Single-Trace Explainable AI (XAI) Inspection",
         "model_layers_label": "Refraction Layers",
+        "trigger_delay_label": "Shot Trigger Delay (t0)",
+        "trigger_fixed_0": "Fixed t0 = 0 ms (Field Default)",
+        "trigger_auto": "Auto-estimate t0",
         "p_wave_guard_title": "Geophysical Integrity Guard (SPEC 5.1)",
         "p_wave_guard_body": (
             "Active dataset is **P-wave (`Vp`)**. Computing code-compliant `Vs30` or TBDY 2018 "
@@ -180,6 +183,9 @@ TRANSLATIONS: dict[Language, dict[str, str]] = {
         "spectrum_title": "Ham vs. İşlenmiş Ortalama FFT Güç Spektrumu",
         "xai_trace_title": "Tek İz Açıklanabilir Yapay Zeka (XAI) İncelemesi",
         "model_layers_label": "Kırılma Katman Sayısı",
+        "trigger_delay_label": "Atış Tetik Gecikmesi (t0)",
+        "trigger_fixed_0": "Sabit t0 = 0 ms (Saha Varsayılanı)",
+        "trigger_auto": "Otomatik t0 Tahmini",
         "p_wave_guard_title": "Jeofizik Bütünlük Koruması (SPEC 5.1)",
         "p_wave_guard_body": (
             "Aktif veri **P-dalgası (`Vp`)** kaydıdır. `Vp` değerlerinden doğrudan yönetmeliğe "

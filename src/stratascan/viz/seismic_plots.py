@@ -43,6 +43,7 @@ class SeismicDisplayConfig:
     view_mode: SeismicViewMode = "hybrid"
     gain: float = 1.0
     clip_percentile: float = 98.0
+    soft_clip: bool = True
     time_window_ms: tuple[float, float] | None = None
     show_sta_lta: bool = True
     show_aic: bool = True
@@ -86,6 +87,36 @@ def _compute_clip_limit(traces: NDArray[np.float64], clip_percentile: float) -> 
     return max(val, 1e-9)
 
 
+def _apply_display_clip(
+    traces: NDArray[np.float64],
+    gain: float,
+    clip_val: float,
+    *,
+    soft_clip: bool,
+) -> NDArray[np.float64]:
+    """Scale traces by `gain` and apply either smooth `tanh` soft-clipping or hard clipping."""
+    scaled = traces * gain
+    if soft_clip:
+        denom = max(clip_val, 1e-12)
+        return np.asarray(denom * np.tanh(scaled / denom), dtype=np.float64)
+    return np.asarray(np.clip(scaled, -clip_val, clip_val), dtype=np.float64)
+
+
+def _compute_edges_from_centers(
+    centers: NDArray[np.float64],
+    default_step: float,
+) -> NDArray[np.float64]:
+    """Build strictly monotonic pcolormesh cell edges from sorted 1D centers."""
+    n = centers.size
+    if n == 1:
+        half = 0.5 * max(default_step, 1.0)
+        return np.array([centers[0] - half, centers[0] + half], dtype=np.float64)
+    midpoints = 0.5 * (centers[:-1] + centers[1:])
+    first_edge = centers[0] - 0.5 * max(float(centers[1] - centers[0]), 1e-6)
+    last_edge = centers[-1] + 0.5 * max(float(centers[-1] - centers[-2]), 1e-6)
+    return np.concatenate([[first_edge], midpoints, [last_edge]])
+
+
 def plot_seismic_gather(
     gather: SeismicGather,
     *,
@@ -117,7 +148,7 @@ def plot_seismic_gather(
     t_view = time_ms[win_mask]
     traces_view = gather.traces[:, win_mask]
     clip_val = _compute_clip_limit(traces_view, cfg.clip_percentile)
-    z_clipped = np.clip(traces_view * cfg.gain, -clip_val, clip_val)
+    z_clipped = _apply_display_clip(traces_view, cfg.gain, clip_val, soft_clip=cfg.soft_clip)
 
     fig = go.Figure()
 
@@ -193,10 +224,11 @@ def plot_seismic_gather(
         if cfg.show_sta_lta:
             m = ensemble_result.sta_lta_result.valid_mask
             if np.any(m):
+                sta_order = np.argsort(x_coords[m])
                 fig.add_trace(
                     go.Scatter(
-                        x=x_coords[m],
-                        y=ensemble_result.sta_lta_result.pick_times_s[m] * 1000.0,
+                        x=x_coords[m][sta_order],
+                        y=ensemble_result.sta_lta_result.pick_times_s[m][sta_order] * 1000.0,
                         mode="lines+markers",
                         name="STA/LTA",
                         line=dict(color="#0284c7", width=1.2, dash="dot"),
@@ -207,10 +239,11 @@ def plot_seismic_gather(
         if cfg.show_aic:
             m = ensemble_result.aic_result.valid_mask
             if np.any(m):
+                aic_order = np.argsort(x_coords[m])
                 fig.add_trace(
                     go.Scatter(
-                        x=x_coords[m],
-                        y=ensemble_result.aic_result.pick_times_s[m] * 1000.0,
+                        x=x_coords[m][aic_order],
+                        y=ensemble_result.aic_result.pick_times_s[m][aic_order] * 1000.0,
                         mode="lines+markers",
                         name="AIC",
                         line=dict(color="#ea580c", width=1.2, dash="dash"),
@@ -737,28 +770,31 @@ def export_gather_png(
     t_view = time_ms[win_mask]
     traces_view = gather.traces[:, win_mask]
     clip_val = _compute_clip_limit(traces_view, cfg.clip_percentile)
+    z_disp = _apply_display_clip(traces_view, cfg.gain, clip_val, soft_clip=cfg.soft_clip)
 
     fig = Figure(figsize=(10.0, 6.0), dpi=dpi)
     FigureCanvasAgg(fig)
     ax = fig.add_subplot(111)
 
     if cfg.view_mode in ("density", "hybrid"):
-        extent = (
-            float(x_coords[0]) - 0.5 * dx,
-            float(x_coords[-1]) + 0.5 * dx,
-            float(t_view[-1]),
-            float(t_view[0]),
-        )
-        im = ax.imshow(
-            np.clip(traces_view * cfg.gain, -clip_val, clip_val).T,
-            aspect="auto",
+        x_sort = np.argsort(x_coords, kind="mergesort")
+        x_sorted = x_coords[x_sort]
+        z_sorted = z_disp[x_sort]
+        x_edges = _compute_edges_from_centers(x_sorted, dx)
+        dt_ms = float(t_view[1] - t_view[0]) if t_view.size > 1 else 1.0
+        t_edges = _compute_edges_from_centers(t_view, dt_ms)
+        im = ax.pcolormesh(
+            x_edges,
+            t_edges,
+            z_sorted.T,
             cmap="RdBu_r",
             vmin=-clip_val,
             vmax=clip_val,
-            extent=extent,
+            shading="flat",
             alpha=0.82 if cfg.view_mode == "hybrid" else 1.0,
         )
-        fig.colorbar(im, ax=ax, label="Amplitude (p98 clip)", shrink=0.8)
+        clip_lbl = "tanh soft-clip" if cfg.soft_clip else f"p{cfg.clip_percentile:.0f} clip"
+        fig.colorbar(im, ax=ax, label=f"Amplitude ({clip_lbl})", shrink=0.8)
 
     if cfg.view_mode in ("wiggle", "hybrid"):
         wiggle_scale = 0.45 * dx * cfg.gain / clip_val

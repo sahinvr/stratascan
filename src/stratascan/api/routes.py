@@ -359,17 +359,18 @@ async def pick_first_breaks(request: Request) -> PickResponse:
             )
         muted_set.add(tr_idx)
 
-    max_time_ms = gather.duration_s * 1000.0
+    start_time_ms = gather.start_time_s * 1000.0
+    end_time_ms = (gather.start_time_s + gather.duration_s) * 1000.0
     manual_overrides_s: dict[int, float] = {}
     for tr_idx, ov_ms in opts.manual_overrides_ms.items():
         if tr_idx < 0 or tr_idx >= gather.n_traces:
             raise ValueError(
                 f"Manual override trace index {tr_idx} out of range [0, {gather.n_traces - 1}]."
             )
-        if not np.isfinite(ov_ms) or ov_ms < 0.0 or ov_ms > max_time_ms:
+        if not np.isfinite(ov_ms) or ov_ms < start_time_ms or ov_ms > end_time_ms:
             raise ValueError(
                 f"Manual override time {ov_ms} ms for trace {tr_idx} "
-                f"must lie in [0, {max_time_ms:.2f}]."
+                f"must lie in [{start_time_ms:.2f}, {end_time_ms:.2f}]."
             )
         if tr_idx not in muted_set:
             manual_overrides_s[tr_idx] = float(ov_ms) / 1000.0
@@ -435,6 +436,7 @@ async def pick_first_breaks(request: Request) -> PickResponse:
         n_traces=gather.n_traces,
         n_samples=gather.n_samples,
         sampling_rate_hz=gather.sampling_rate_hz,
+        start_time_s=gather.start_time_s,
         offsets_m=[_finite_or_none(float(x)) for x in gather.offsets_m],
         dead_trace_indices=list(ens_res.qc.dead_indices),
         corrupted_trace_indices=list(ens_res.qc.corrupted_indices),

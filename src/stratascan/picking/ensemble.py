@@ -306,6 +306,7 @@ def pick_gather_ensemble(
         )
 
     # 3. Physics-guided local re-picking for outliers or disagreed traces far from reference curve
+    t0_offset = gather.start_time_s
     refined_times = consensus_times.copy()
     refined_weights = consensus_weights.copy()
     guided_corrected = np.zeros(n_traces, dtype=np.bool_)
@@ -326,8 +327,9 @@ def pick_gather_ensemble(
             if not needs_refinement:
                 continue
 
-            lo_s = max(0.0, t_ref - cfg.guided_search_radius_s)
-            hi_s = min((n_samples - 1) / fs, t_ref + cfg.guided_search_radius_s)
+            t_ref_rel = t_ref - t0_offset
+            lo_s = max(0.0, t_ref_rel - cfg.guided_search_radius_s)
+            hi_s = min((n_samples - 1) / fs, t_ref_rel + cfg.guided_search_radius_s)
             lo_idx = int(np.floor(lo_s * fs))
             hi_idx = min(n_samples, int(np.ceil(hi_s * fs)) + 1)
 
@@ -335,16 +337,21 @@ def pick_gather_ensemble(
                 prob_slice = ml_res.probabilities[i, lo_idx:hi_idx]
                 best_local = int(np.argmax(prob_slice))
                 best_prob = float(prob_slice[best_local])
-                t_local_ml = (lo_idx + best_local) / fs
+                t_local_ml = t0_offset + (lo_idx + best_local) / fs
 
                 if best_prob >= cfg.guided_min_ml_prob:
                     # Cross-check with local windowed AIC inside the guided window
-                    aic_lo = max(0.0, t_ref - 0.025)
-                    aic_hi = min((n_samples - 1) / fs, t_ref + 0.020)
-                    _, t_local_aic, _ = pick_trace_aic(
+                    aic_lo = max(0.0, t_ref_rel - 0.025)
+                    aic_hi = min((n_samples - 1) / fs, t_ref_rel + 0.020)
+                    _, t_local_aic_rel, _ = pick_trace_aic(
                         prep_active.gather.traces[i],
                         sampling_rate_hz=fs,
                         config=AICConfig(use_auto_window=False, search_window_s=(aic_lo, aic_hi)),
+                    )
+                    t_local_aic = (
+                        t0_offset + t_local_aic_rel
+                        if np.isfinite(t_local_aic_rel)
+                        else float("nan")
                     )
                     if np.isfinite(t_local_aic) and abs(t_local_aic - t_local_ml) <= 0.0020:
                         refined_times[i] = 0.65 * t_local_ml + 0.35 * t_local_aic
@@ -390,11 +397,11 @@ def pick_gather_ensemble(
         if i in active_overrides:
             t_ov = active_overrides[i]
             final_times[i] = t_ov
-            sample_idx = int(np.clip(round(t_ov * fs), 0, n_samples - 1))
+            sample_idx = int(np.clip(round((t_ov - t0_offset) * fs), 0, n_samples - 1))
             final_samples[i] = sample_idx
             final_valid[i] = True
             local_snr_db[i] = estimate_local_snr_db(
-                prep_causal.gather.traces[i], t_ov, sampling_rate_hz=fs
+                prep_causal.gather.traces[i], t_ov - t0_offset, sampling_rate_hz=fs
             )
             res_s = (
                 float(phys_final.residuals_s[i])
@@ -421,7 +428,7 @@ def pick_gather_ensemble(
             flagged_reasons.append("unpicked_trace")
             continue
 
-        sample_idx = int(np.clip(round(t_pick * fs), 0, n_samples - 1))
+        sample_idx = int(np.clip(round((t_pick - t0_offset) * fs), 0, n_samples - 1))
         final_samples[i] = sample_idx
         final_valid[i] = True
 
@@ -431,7 +438,9 @@ def pick_gather_ensemble(
         ml_local_prob = float(np.max(ml_res.probabilities[i, p_lo:p_hi]))
 
         # Local SNR around final pick (computed on causal filtered trace to avoid precursor bias)
-        snr_i = estimate_local_snr_db(prep_causal.gather.traces[i], t_pick, sampling_rate_hz=fs)
+        snr_i = estimate_local_snr_db(
+            prep_causal.gather.traces[i], t_pick - t0_offset, sampling_rate_hz=fs
+        )
         local_snr_db[i] = snr_i
         snr_score = float(np.clip((snr_i - 0.0) / 14.0, 0.05, 1.0)) if np.isfinite(snr_i) else 0.3
 

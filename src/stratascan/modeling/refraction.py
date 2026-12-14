@@ -218,8 +218,9 @@ def _refine_model_nonlinear(
     fix_t0 = cfg.trigger_delay_s is not None
     c_min = cfg.min_velocity_contrast
 
-    # Parameterize velocities via ratios so strict ordering V_k >= c_min * V_{k-1} always holds:
-    # params = [t0 (if free), v1, r2, ..., h1, ...]
+    # Parameterize velocities via smooth box-constrained fractions so strict ordering
+    # V_i >= c_min * V_{i-1} and V_i <= max_velocity_m_s hold without hard-clip Jacobian kinks:
+    # params = [t0 (if free), v1, u2, ..., h1, ...] where u_i in [0, 1].
     p0_list: list[float] = []
     lb_list: list[float] = []
     ub_list: list[float] = []
@@ -230,16 +231,22 @@ def _refine_model_nonlinear(
         lb_list.append(0.0)
         ub_list.append(t0_ub)
 
-    v1_init = float(np.clip(init_velocities[0], cfg.min_velocity_m_s, cfg.max_velocity_m_s))
+    max_v1 = max(cfg.min_velocity_m_s * 1.01, cfg.max_velocity_m_s / (c_min ** max(k - 1, 0)))
+    v1_init = float(np.clip(init_velocities[0], cfg.min_velocity_m_s, max_v1))
     p0_list.append(v1_init)
     lb_list.append(cfg.min_velocity_m_s)
-    ub_list.append(cfg.max_velocity_m_s)
+    ub_list.append(max_v1)
 
+    v_prev_init = v1_init
     for i in range(1, k):
-        ratio = max(init_velocities[i] / max(init_velocities[i - 1], 1e-6), c_min + 0.01)
-        p0_list.append(min(ratio, 15.0))
-        lb_list.append(c_min)
-        ub_list.append(15.0)
+        v_lo = v_prev_init * c_min
+        v_hi = cfg.max_velocity_m_s / (c_min ** (k - 1 - i))
+        span = max(v_hi - v_lo, 1e-6)
+        u_init = float(np.clip((init_velocities[i] - v_lo) / span, 0.02, 0.98))
+        p0_list.append(u_init)
+        lb_list.append(0.0)
+        ub_list.append(1.0)
+        v_prev_init = v_lo + u_init * max(v_hi - v_lo, 0.0)
 
     max_h = max(float(np.max(x)) * 0.75, 5.0)
     for h in init_thicknesses:
@@ -257,8 +264,11 @@ def _refine_model_nonlinear(
             pos += 1
         v_list = [float(params[pos])]
         pos += 1
-        for _ in range(1, k):
-            v_list.append(min(v_list[-1] * float(params[pos]), cfg.max_velocity_m_s))
+        for i in range(1, k):
+            v_lo = v_list[-1] * c_min
+            v_hi = cfg.max_velocity_m_s / (c_min ** (k - 1 - i))
+            v_i = v_lo + float(params[pos]) * max(v_hi - v_lo, 0.0)
+            v_list.append(v_i)
             pos += 1
         h_tuple = tuple(float(params[pos + j]) for j in range(k - 1))
         return t0, tuple(v_list), h_tuple
@@ -508,11 +518,17 @@ def fit_refraction_model(
         x_co = (dt_i * v_prev * v_curr) / (v_curr - v_prev)
         crossovers.append(float(x_co))
 
-    # Time-term delay times per receiver relative to assigned layer velocity
+    # 1D symmetric half-delay approximation for refracted arrivals (`assignments > 0`);
+    # direct arrivals (`assignments == 0`) have zero refractor delay (`0.0`).
+    # Full Gardner shot/receiver delay separation requires reciprocal shot pairs.
     assigned_vel = np.asarray(
         [chosen.velocities[int(idx)] for idx in chosen.assignments], dtype=np.float64
     )
-    time_term_delays = 0.5 * ((t - chosen.t0) - (x / assigned_vel))
+    time_term_delays = np.where(
+        chosen.assignments > 0,
+        0.5 * ((t - chosen.t0) - (x / assigned_vel)),
+        0.0,
+    )
 
     residuals = chosen.predicted_times - t
     rmse_ms = float(np.sqrt(np.mean(residuals * residuals)) * 1000.0)

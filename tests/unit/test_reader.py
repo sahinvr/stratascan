@@ -334,3 +334,71 @@ def test_stream_to_gather_trims_uniform_negative_seg2_delay() -> None:
     untrimmed = stream_to_gather(Stream([tr0, tr1]), file_format="SEG2", trim_pretrigger=False)
     assert untrimmed.n_samples == 600
     assert untrimmed.trace_metadata[0].delay_s == pytest.approx(-0.250)
+
+
+def test_segy_2d_xy_offsets_and_zero_offset_roundtrip(tmp_path: Path) -> None:
+    """SEG-Y reader must compute 2D (X,Y) distance and preserve 0.0 m colocated traces."""
+    from obspy import UTCDateTime
+    from obspy.core.trace import Stats
+    from obspy.io.segy.segy import SEGYTraceHeader
+
+    # 1. North-South line along Y axis (X=0)
+    traces = []
+    for y_val in (0, 5000, 10000, 15000):
+        tr = Trace(
+            data=np.linspace(0.0, 1.0, 64, dtype=np.float32),
+            header=Stats(
+                {"sampling_rate": 1000.0, "npts": 64, "starttime": UTCDateTime(2026, 1, 1)}
+            ),
+        )
+        hdr = SEGYTraceHeader()
+        hdr.scalar_to_be_applied_to_all_coordinates = -1000
+        hdr.source_coordinate_x = 0
+        hdr.source_coordinate_y = 0
+        hdr.group_coordinate_x = 0
+        hdr.group_coordinate_y = y_val
+        tr.stats.segy = {"trace_header": hdr}
+        traces.append(tr)
+
+    ns_gather = stream_to_gather(Stream(traces), file_format="SEGY")
+    np.testing.assert_allclose(ns_gather.offsets_m, [0.0, 5.0, 10.0, 15.0], atol=1e-4)
+    assert ns_gather.has_valid_offsets is True
+
+    # 2. write_segy -> read_seismic_file roundtrip starting at 0.0 m
+    zero_gather = SeismicGather(
+        traces=np.ones((4, 64), dtype=np.float64) * np.arange(64)[np.newaxis, :],
+        sampling_rate_hz=1000.0,
+        offsets_m=np.array([0.0, 2.0, 4.0, 6.0], dtype=np.float64),
+        file_format="SYNTHETIC",
+    )
+    out = write_segy(zero_gather, tmp_path / "zero_off.sgy")
+    reloaded = read_seismic_file(out)
+    np.testing.assert_allclose(reloaded.offsets_m, [0.0, 2.0, 4.0, 6.0], atol=1e-3)
+    assert reloaded.has_valid_offsets is True
+
+
+def test_positive_delay_start_time_and_split_spread_warning() -> None:
+    """Uniform positive DELAY must populate start_time_s; split-spread must emit warning."""
+    fs = 1000.0
+    trs: list[Trace] = []
+    for idx, rx in enumerate((-10.0, -5.0, 5.0, 10.0)):
+        tr = Trace(
+            data=np.sin(np.linspace(0.0, 6.0, 100)) + (idx + 1) * 0.1,
+            header={
+                "sampling_rate": fs,
+                "seg2": {
+                    "CHANNEL_NUMBER": str(idx + 1),
+                    "SOURCE_LOCATION": "0.0",
+                    "RECEIVER_LOCATION": str(rx),
+                    "DELAY": "0.050",
+                },
+            },
+        )
+        trs.append(tr)
+
+    gather = stream_to_gather(Stream(trs), file_format="SEG2")
+    assert gather.start_time_s == pytest.approx(0.050)
+    assert gather.time_axis_s[0] == pytest.approx(0.050)
+    assert gather.time_axis_s[10] == pytest.approx(0.060)
+    assert any("positive uniform delay" in w.lower() for w in gather.warnings)
+    assert any("split-spread" in w.lower() for w in gather.warnings)

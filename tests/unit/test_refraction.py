@@ -177,3 +177,27 @@ def test_refraction_validation_errors() -> None:
 
     with pytest.raises(ValueError, match="valid offset-time picks"):
         fit_refraction_model(np.array([2.0, 4.0]), np.array([0.01, 0.02]))
+
+
+def test_refraction_jacobian_high_bound_and_direct_wave_zero_delay() -> None:
+    """Modeler must respect max_velocity_m_s smoothly and return 0 delay on Layer 0."""
+    offsets = np.arange(2.0, 62.0, 2.0, dtype=np.float64)
+    true_vels = (450.0, 1400.0, 3400.0)
+    true_thk = (4.0, 10.0)
+    t_obs, _, _ = forward_refraction_traveltimes(offsets, true_vels, true_thk, trigger_delay_s=0.0)
+
+    # Tight max_velocity_m_s=3500 m/s near true V3=3400 m/s exercises upper-bound parameterization
+    model = fit_refraction_model(
+        offsets,
+        t_obs,
+        wave_type="P",
+        config=RefractionConfig(n_layers=3, trigger_delay_s=0.0, max_velocity_m_s=3500.0),
+    )
+    assert model.layers[-1].velocity_m_s <= 3500.0 + 1e-6
+    assert model.layers[1].velocity_m_s >= 1.15 * model.layers[0].velocity_m_s - 1e-6
+    assert model.layers[2].velocity_m_s >= 1.15 * model.layers[1].velocity_m_s - 1e-6
+    assert model.rmse_ms < 0.2
+
+    direct_mask = model.layer_assignments == 0
+    assert np.any(direct_mask)
+    np.testing.assert_allclose(model.time_term_delays_s[direct_mask], 0.0, atol=1e-12)

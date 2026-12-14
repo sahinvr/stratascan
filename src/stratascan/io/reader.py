@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -61,6 +62,7 @@ class SeismicGather:
     offsets_m: NDArray[np.float64]
     file_format: GatherFormat
     source_path: Path | None = None
+    start_time_s: float = 0.0
     trace_metadata: tuple[TraceMetadata, ...] = field(default_factory=tuple)
     warnings: tuple[str, ...] = field(default_factory=tuple)
 
@@ -77,6 +79,10 @@ class SeismicGather:
         if not np.isfinite(self.sampling_rate_hz) or self.sampling_rate_hz <= 0.0:
             raise SeismicValidationError(
                 f"Sampling rate must be positive and finite, got {self.sampling_rate_hz}."
+            )
+        if not np.isfinite(self.start_time_s):
+            raise SeismicValidationError(
+                f"start_time_s must be finite, got {self.start_time_s}."
             )
         if self.offsets_m.shape != (n_traces,):
             raise SeismicValidationError(
@@ -108,7 +114,7 @@ class SeismicGather:
     @property
     def time_axis_s(self) -> NDArray[np.float64]:
         """Time axis in seconds corresponding to each sample."""
-        return np.arange(self.n_samples, dtype=np.float64) * self.dt_s
+        return self.start_time_s + np.arange(self.n_samples, dtype=np.float64) * self.dt_s
 
     @property
     def dead_trace_indices(self) -> tuple[int, ...]:
@@ -199,7 +205,9 @@ def _extract_segy_metadata(trace: Trace, idx: int, is_dead: bool) -> TraceMetada
     multiplier = _segy_coordinate_multiplier(coord_scalar)
 
     raw_src_x = _parse_float(getattr(header, "source_coordinate_x", None))
+    raw_src_y = _parse_float(getattr(header, "source_coordinate_y", None))
     raw_grp_x = _parse_float(getattr(header, "group_coordinate_x", None))
+    raw_grp_y = _parse_float(getattr(header, "group_coordinate_y", None))
     raw_dist = _parse_float(
         getattr(
             header,
@@ -212,13 +220,15 @@ def _extract_segy_metadata(trace: Trace, idx: int, is_dead: bool) -> TraceMetada
     receiver_x_m: float | None = None
     offset_m: float | None = None
 
-    has_coords = (raw_src_x is not None and raw_src_x != 0.0) or (
-        raw_grp_x is not None and raw_grp_x != 0.0
+    has_coords = any(
+        val is not None and val != 0.0 for val in (raw_src_x, raw_src_y, raw_grp_x, raw_grp_y)
     )
     if has_coords:
         source_x_m = (raw_src_x or 0.0) * multiplier
         receiver_x_m = (raw_grp_x or 0.0) * multiplier
-        offset_m = abs(receiver_x_m - source_x_m)
+        source_y_m = (raw_src_y or 0.0) * multiplier
+        receiver_y_m = (raw_grp_y or 0.0) * multiplier
+        offset_m = math.hypot(receiver_x_m - source_x_m, receiver_y_m - source_y_m)
     elif raw_dist is not None and raw_dist != 0.0:
         offset_m = abs(raw_dist)
 
@@ -383,12 +393,30 @@ def stream_to_gather(
 
     traces_matrix = np.vstack(trace_rows)
 
-    # Trim uniform negative SEG-2/SEG-Y pre-trigger recording delay (e.g. DELAY = -0.500 s)
-    # so sample index 0 aligns with shot trigger time t = 0.0 s.
-    if trim_pretrigger and metadata_list:
+    # Resolve zero-offset (shot-colocated) SEG-Y traces when sibling traces carry valid geometry
+    if file_format == "SEGY" and any(
+        m.offset_m is not None and m.offset_m > 0.0 for m in metadata_list
+    ):
+        for idx, meta in enumerate(metadata_list):
+            if meta.offset_m is None:
+                metadata_list[idx] = TraceMetadata(
+                    channel_index=meta.channel_index,
+                    channel_number=meta.channel_number,
+                    offset_m=0.0,
+                    receiver_x_m=0.0 if meta.receiver_x_m is None else meta.receiver_x_m,
+                    source_x_m=0.0 if meta.source_x_m is None else meta.source_x_m,
+                    delay_s=meta.delay_s,
+                    is_dead=meta.is_dead,
+                )
+                offsets_list[idx] = 0.0
+
+    # Handle uniform negative pre-trigger DELAY (trim) and uniform positive DELAY (start_time_s)
+    start_time_s = 0.0
+    if metadata_list:
         delays = [m.delay_s for m in metadata_list]
         first_delay = delays[0]
-        if first_delay < -1e-6 and all(np.isclose(d, first_delay, atol=1e-4) for d in delays):
+        delay_span = max(delays) - min(delays)
+        if trim_pretrigger and first_delay < -1e-6 and delay_span <= 1e-4:
             pre_samples = int(round(-first_delay * ref_sr))
             if 0 < pre_samples < traces_matrix.shape[1] - 16:
                 traces_matrix = np.ascontiguousarray(traces_matrix[:, pre_samples:])
@@ -410,6 +438,29 @@ def stream_to_gather(
                     f"Trimmed {pre_samples} pre-trigger sample(s) ({-first_delay:.3f} s) from "
                     f"uniform negative DELAY header so t=0 aligns with shot trigger."
                 )
+        elif first_delay > 1e-6 and delay_span <= 1e-4:
+            start_time_s = float(first_delay)
+            warnings_list.append(
+                f"Positive uniform DELAY header ({start_time_s:.4f} s) preserved in "
+                "start_time_s / time_axis_s."
+            )
+        elif delay_span > 1e-4:
+            warnings_list.append(
+                f"Non-uniform trace DELAY headers detected "
+                f"(range {min(delays):.4f}..{max(delays):.4f} s); timing referenced to 0.0 s."
+            )
+
+    # Warn on split-spread geometry (receivers on both sides of source)
+    signed_x = [
+        m.receiver_x_m - m.source_x_m
+        for m in metadata_list
+        if m.receiver_x_m is not None and m.source_x_m is not None
+    ]
+    if sum(1 for d in signed_x if d < -1e-6) >= 2 and sum(1 for d in signed_x if d > 1e-6) >= 2:
+        warnings_list.append(
+            "Split-spread geometry detected (receivers on both sides of source); 1D single-sided "
+            "inversion folds signed offsets into |offset| and may average dipping-layer velocities."
+        )
 
     dead_indices = [m.channel_index for m in metadata_list if m.is_dead]
     if dead_indices:
@@ -429,6 +480,7 @@ def stream_to_gather(
         n_traces=int(traces_matrix.shape[0]),
         n_samples=int(traces_matrix.shape[1]),
         sampling_rate_hz=ref_sr,
+        start_time_s=start_time_s,
         n_dead_traces=len(dead_indices),
     )
 
@@ -438,6 +490,7 @@ def stream_to_gather(
         offsets_m=offsets_arr,
         file_format=file_format,
         source_path=source_path,
+        start_time_s=start_time_s,
         trace_metadata=tuple(metadata_list),
         warnings=tuple(warnings_list),
     )

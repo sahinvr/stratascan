@@ -602,7 +602,7 @@ class LightGBMFirstBreakPicker:
                     trace_probs, lo_global, hi_global, fs, self.config
                 )
                 pick_samples[tr_idx] = best_idx
-                pick_times[tr_idx] = best_idx / fs
+                pick_times[tr_idx] = gather.start_time_s + (best_idx / fs)
                 scores[tr_idx] = float(trace_probs[best_idx])
                 picked_mask[tr_idx] = True
 

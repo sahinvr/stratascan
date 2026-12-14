@@ -154,6 +154,7 @@ class PickResponse(BaseModel):
     n_traces: int
     n_samples: int
     sampling_rate_hz: float
+    start_time_s: float = 0.0
     offsets_m: list[float | None]
     dead_trace_indices: list[int]
     corrupted_trace_indices: list[int]

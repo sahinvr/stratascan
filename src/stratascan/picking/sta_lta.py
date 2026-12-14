@@ -229,7 +229,7 @@ def pick_gather_sta_lta(
         )
         if sample_idx >= 0 and np.isfinite(time_s):
             pick_samples[i] = sample_idx
-            pick_times[i] = time_s
+            pick_times[i] = gather.start_time_s + time_s
             scores[i] = score
             picked_mask[i] = True
 

@@ -160,3 +160,31 @@ def test_pickers_respect_explicit_search_window() -> None:
     assert np.all(sta_res.pick_times_s <= win[1])
     assert np.all(aic_res.pick_times_s >= win[0])
     assert np.all(aic_res.pick_times_s <= win[1])
+
+
+def test_pickers_honor_positive_gather_start_time_s() -> None:
+    """All gather pickers must offset pick_times_s by gather.start_time_s."""
+    from dataclasses import replace
+
+    from stratascan.picking.ensemble import pick_gather_ensemble
+
+    syn = generate_synthetic_gather(
+        SyntheticConfig(
+            n_traces=8,
+            snr_db=16.0,
+            dead_trace_indices=(),
+            corrupted_trace_indices=(),
+            seed=19,
+        )
+    )
+    shifted_gather = replace(syn.gather, start_time_s=0.050)
+    sta_base = pick_gather_sta_lta(syn.gather)
+    sta_shift = pick_gather_sta_lta(shifted_gather)
+    aic_base = pick_gather_aic(syn.gather)
+    aic_shift = pick_gather_aic(shifted_gather)
+    ens_base = pick_gather_ensemble(syn.gather)
+    ens_shift = pick_gather_ensemble(shifted_gather)
+
+    np.testing.assert_allclose(sta_shift.pick_times_s, sta_base.pick_times_s + 0.050, atol=1e-6)
+    np.testing.assert_allclose(aic_shift.pick_times_s, aic_base.pick_times_s + 0.050, atol=1e-6)
+    np.testing.assert_allclose(ens_shift.pick_times_s, ens_base.pick_times_s + 0.050, atol=1e-6)

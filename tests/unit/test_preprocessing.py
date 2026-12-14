@@ -198,3 +198,44 @@ def test_harmonic_notch_preserves_quiet_prearrival_under_loud_ground_roll() -> N
     pre_hum_after = float(np.sqrt(np.mean(filtered_hum[:160] ** 2)))
     attenuation_db = 20.0 * np.log10(pre_hum_before / max(pre_hum_after, 1e-12))
     assert attenuation_db >= 15.0
+
+
+def test_causal_iir_notch_and_near_offset_qc_protection() -> None:
+    """Causal IIR notch must stay causal and 1/r near-offset decay must not false-flag QC."""
+    from stratascan.io.reader import SeismicGather
+    from stratascan.preprocessing.filters import detect_faulty_channels
+
+    # 1. Causal IIR notch: impulse at sample 200 must produce zero response before sample 200
+    fs = 1000.0
+    imp = np.zeros((1, 400), dtype=np.float64)
+    imp[0, 200] = 1.0
+    g_imp = SeismicGather(
+        traces=imp,
+        sampling_rate_hz=fs,
+        offsets_m=np.array([5.0], dtype=np.float64),
+        file_format="SYNTHETIC",
+    )
+    prep = preprocess_gather(
+        g_imp,
+        PreprocessingConfig(
+            detrend_mode="none",
+            notch_freq_hz=50.0,
+            notch_method="iir",
+            bandpass_low_hz=None,
+            bandpass_high_hz=None,
+            zero_phase=False,
+            normalization="none",
+        ),
+    )
+    assert np.allclose(prep.gather.traces[0, :200], 0.0, atol=1e-12)
+
+    # 2. Near-offset 1/r smooth geometric decay must NOT trigger false corrupted_channel
+    offsets = np.arange(1.0, 25.0, 2.0, dtype=np.float64)
+    t = np.linspace(0.0, 0.2, 200, dtype=np.float64)
+    wave = np.sin(2.0 * np.pi * 40.0 * t) * np.exp(-15.0 * t)
+    # Channel 0 at 1 m is ~5x stronger than neighbors 3 m and 5 m (natural 1/r decay)
+    amps = np.array([15.0, 3.8, 2.5, 2.0, 1.7, 1.5, 1.3, 1.2, 1.1, 1.0, 0.95, 0.9])
+    traces = amps[:, np.newaxis] * wave[np.newaxis, :]
+    qc = detect_faulty_channels(traces, offsets_m=offsets)
+    assert 0 not in qc.corrupted_indices
+    assert bool(qc.valid_mask[0]) is True

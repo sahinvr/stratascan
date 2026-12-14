@@ -394,6 +394,7 @@ def apply_agc(
 def detect_faulty_channels(
     traces: NDArray[np.float64],
     *,
+    offsets_m: NDArray[np.float64] | None = None,
     dead_rms_ratio: float = 1e-4,
     corrupted_local_rms_factor: float = 4.0,
     corrupted_global_rms_factor: float = 2.5,
@@ -402,8 +403,9 @@ def detect_faulty_channels(
 ) -> ChannelQCReport:
     """Detect dead (flat/near-zero) and corrupted (spike/loud-noise/clipped) channels.
 
-    Uses local neighborhood median RMS and peak amplitudes alongside global medians so
-    smooth near-to-far geometric spreading attenuation does not trigger false positives.
+    Uses offset-ordered local neighborhood median RMS and peak amplitudes alongside global
+    medians so smooth near-to-far 1/r geometric spreading decay does not trigger false
+    positives on the nearest-offset receiver.
     """
     arr, _ = _ensure_2d_float64(traces)
     n_traces = arr.shape[0]
@@ -413,6 +415,7 @@ def detect_faulty_channels(
     trace_rms = np.sqrt(np.mean(centered * centered, axis=1))
     trace_peak = np.max(np.abs(centered), axis=1)
     trace_ptp = np.ptp(arr, axis=1)
+    trace_crest = trace_peak / np.maximum(trace_rms, 1e-12)
 
     nonzero_rms = trace_rms[trace_ptp > 0.0]
     global_med_rms = float(np.median(nonzero_rms)) if nonzero_rms.size > 0 else 0.0
@@ -425,6 +428,15 @@ def detect_faulty_channels(
             dead_set.add(i)
 
     live_indices = [i for i in range(n_traces) if i not in dead_set]
+    has_valid_offsets = (
+        offsets_m is not None
+        and offsets_m.shape == (n_traces,)
+        and bool(np.all(np.isfinite(offsets_m[live_indices])))
+        and len(live_indices) > 1
+    )
+    if has_valid_offsets and offsets_m is not None:
+        live_indices = sorted(live_indices, key=lambda idx: float(offsets_m[idx]))
+
     corrupted_set: set[int] = set()
 
     if len(live_indices) >= 3:
@@ -440,6 +452,7 @@ def detect_faulty_channels(
 
             local_med_rms = float(np.median(trace_rms[neighbors]))
             local_med_peak = float(np.median(trace_peak[neighbors]))
+            local_med_crest = float(np.median(trace_crest[neighbors]))
 
             is_rms_outlier = (
                 local_med_rms > 0.0
@@ -451,6 +464,19 @@ def detect_faulty_channels(
                 and trace_peak[idx] > corrupted_local_peak_factor * local_med_peak
                 and trace_rms[idx] > 1.5 * local_med_rms
             )
+
+            # Guard nearest-offset receiver against natural 1/r geometric amplitude decay
+            if pos == 0 and has_valid_offsets and (is_rms_outlier or is_peak_outlier):
+                next1, next2 = live_indices[1], live_indices[2]
+                smooth_decay = trace_rms[idx] > trace_rms[next1] >= trace_rms[next2]
+                spike_crest_anomaly = trace_crest[idx] > 1.6 * max(local_med_crest, 1.0)
+                extreme_rms = (
+                    local_med_rms > 0.0
+                    and trace_rms[idx] > 1.5 * corrupted_local_rms_factor * local_med_rms
+                )
+                if smooth_decay and not spike_crest_anomaly and not extreme_rms:
+                    continue
+
             if is_rms_outlier or is_peak_outlier:
                 corrupted_set.add(idx)
 
@@ -476,6 +502,7 @@ def preprocess_gather(
 
     qc = detect_faulty_channels(
         gather.traces,
+        offsets_m=gather.offsets_m,
         dead_rms_ratio=cfg.dead_rms_ratio,
         corrupted_local_rms_factor=cfg.corrupted_local_rms_factor,
         corrupted_global_rms_factor=cfg.corrupted_global_rms_factor,
@@ -494,7 +521,7 @@ def preprocess_gather(
             quality_factor=cfg.notch_quality_factor,
             harmonics=cfg.notch_harmonics,
             method=cfg.notch_method,
-            zero_phase=True,
+            zero_phase=cfg.zero_phase,
         )
 
     if cfg.bandpass_low_hz is not None or cfg.bandpass_high_hz is not None:
@@ -552,6 +579,7 @@ def preprocess_gather(
         offsets_m=gather.offsets_m.copy(),
         file_format=gather.file_format,
         source_path=gather.source_path,
+        start_time_s=gather.start_time_s,
         trace_metadata=updated_meta,
         warnings=tuple(warnings_list),
     )

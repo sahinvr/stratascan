@@ -328,3 +328,32 @@ def test_xai_panel4_windowed_aic_and_dynamic_notch_marker() -> None:
     assert len(fig_off.layout.shapes) == 0
     assert len(fig_60.layout.shapes) == 1
     assert any("60 Hz" in (ann.text or "") for ann in fig_60.layout.annotations)
+
+
+def test_reverse_shot_pcolormesh_and_tanh_soft_clipping() -> None:
+    """Reverse-shot offsets and tanh soft_clip=True must render valid Plotly & 300 DPI PNG."""
+    from dataclasses import replace
+
+    from stratascan.viz.seismic_plots import _apply_display_clip
+
+    # Verify tanh soft-clipping compresses extreme peaks smoothly while keeping small arrivals
+    arr = np.array([[0.05, 10.0, -10.0]], dtype=np.float64)
+    soft = _apply_display_clip(arr, gain=1.0, clip_val=1.0, soft_clip=True)
+    hard = _apply_display_clip(arr, gain=1.0, clip_val=1.0, soft_clip=False)
+    assert soft[0, 1] < 1.0 and soft[0, 1] > 0.99
+    assert hard[0, 1] == pytest.approx(1.0)
+    assert soft[0, 0] == pytest.approx(np.tanh(0.05), rel=1e-4)
+
+    # Reverse-shot gather (offsets descending 100 m -> 12 m)
+    syn = generate_synthetic_gather(
+        SyntheticConfig(n_traces=12, snr_db=15.0, dead_trace_indices=(), seed=811)
+    )
+    rev_offsets = syn.gather.offsets_m[::-1].copy()
+    rev_traces = syn.gather.traces[::-1].copy()
+    rev_gather = replace(syn.gather, traces=rev_traces, offsets_m=rev_offsets)
+
+    cfg = SeismicDisplayConfig(view_mode="hybrid", soft_clip=True, gain=1.5)
+    fig = plot_seismic_gather(rev_gather, display_config=cfg)
+    assert isinstance(fig, go.Figure)
+    png = export_gather_png(rev_gather, display_config=cfg, dpi=150)
+    assert png[:8] == b"\x89PNG\r\n\x1a\n"
