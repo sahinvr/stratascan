@@ -14,20 +14,22 @@ from scipy import ndimage
 
 from stratascan.io.reader import SeismicGather
 from stratascan.picking.base import PickResult
+from stratascan.picking.sta_lta import STALTAConfig, compute_sta_lta_curve
 
 
 @dataclass(frozen=True)
 class AICConfig:
     """Configuration for the Maeda (1985) AIC first-break picker."""
 
-    # Automatically focus window around the main arrival energy peak to avoid trailing-noise bias
+    # Automatically focus window around the FIRST significant energy onset (avoiding ground roll)
     use_auto_window: bool = True
     envelope_window_s: float = 0.008
-    pre_peak_window_s: float = 0.080
+    pre_peak_window_s: float = 0.050
     post_peak_window_s: float = 0.018
+    onset_trigger_threshold: float = 7.5
 
     # Minimum boundary margin inside the analysis window to avoid degenerate variances
-    min_margin_s: float = 0.004
+    min_margin_s: float = 0.0025
 
     # Optional explicit search window `(start_s, end_s)` overriding automatic windowing
     search_window_s: tuple[float, float] | None = None
@@ -98,7 +100,12 @@ def _resolve_aic_window(
     sampling_rate_hz: float,
     cfg: AICConfig,
 ) -> tuple[int, int]:
-    """Determine `[win_start, win_end)` indices for AIC evaluation."""
+    """Determine `[win_start, win_end)` indices for AIC evaluation.
+
+    Centers the window on the FIRST significant energy onset (via backward-LTA / forward-STA)
+    so higher-amplitude surface waves (ground roll) arriving later do not hijack the AIC window.
+    Falls back to global energy-envelope peak on very low-SNR traces with no clear trigger.
+    """
     n = trace.size
     margin = max(int(round(cfg.min_margin_s * sampling_rate_hz)), 4)
 
@@ -110,16 +117,32 @@ def _resolve_aic_window(
     if not cfg.use_auto_window:
         return 0, n
 
-    env_samples = max(int(round(cfg.envelope_window_s * sampling_rate_hz)), 3)
-    sq = trace * trace
-    energy_env = ndimage.uniform_filter1d(sq, size=env_samples, mode="nearest")
-    peak_idx = int(np.argmax(energy_env))
+    sta_cfg = STALTAConfig(
+        sta_window_s=0.010,
+        lta_window_s=0.040,
+        min_lta_s=max(cfg.min_margin_s, 0.0025),
+        water_level_ratio=0.25,
+    )
+    ratio = compute_sta_lta_curve(trace, sampling_rate_hz=sampling_rate_hz, config=sta_cfg)
+    eff_onset_thresh = max(cfg.onset_trigger_threshold, 0.20 * float(np.max(ratio)))
+    above = np.flatnonzero(ratio >= eff_onset_thresh)
+
+    if above.size > 0:
+        first_cross = int(above[0])
+        n_sta = max(int(round(sta_cfg.sta_window_s * sampling_rate_hz)), 3)
+        local_end = min(n, first_cross + n_sta + 1)
+        anchor_idx = first_cross + int(np.argmax(ratio[first_cross:local_end]))
+    else:
+        env_samples = max(int(round(cfg.envelope_window_s * sampling_rate_hz)), 3)
+        sq = trace * trace
+        energy_env = ndimage.uniform_filter1d(sq, size=env_samples, mode="nearest")
+        anchor_idx = int(np.argmax(energy_env))
 
     pre_samples = max(int(round(cfg.pre_peak_window_s * sampling_rate_hz)), margin * 2)
     post_samples = max(int(round(cfg.post_peak_window_s * sampling_rate_hz)), margin * 2)
 
-    lo = max(0, peak_idx - pre_samples)
-    hi = min(n, peak_idx + post_samples)
+    lo = max(0, anchor_idx - pre_samples)
+    hi = min(n, anchor_idx + post_samples)
 
     if hi - lo <= 2 * margin + 4:
         return 0, n

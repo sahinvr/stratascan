@@ -288,3 +288,49 @@ def test_seismic_gather_direct_validation() -> None:
             offsets_m=np.array([1.0, 2.0]),
             file_format="SYNTHETIC",
         )
+
+
+def test_stream_to_gather_trims_uniform_negative_seg2_delay() -> None:
+    """Uniform negative SEG-2 DELAY (pre-trigger) should be trimmed so t=0 is shot trigger."""
+    fs = 1000.0
+    n_samples = 600  # 0.25 s pre-trigger + 0.35 s post-trigger
+    data0 = np.zeros(n_samples, dtype=np.float64)
+    data0[270] = 1.0  # impulse at 20 ms after shot trigger (index 250)
+    data1 = np.zeros(n_samples, dtype=np.float64)
+    data1[285] = 1.0  # impulse at 35 ms after shot trigger
+
+    tr0 = Trace(
+        data=data0,
+        header={
+            "sampling_rate": fs,
+            "seg2": {
+                "CHANNEL_NUMBER": "1",
+                "SOURCE_LOCATION": "0.0",
+                "RECEIVER_LOCATION": "5.0",
+                "DELAY": "-0.250",
+            },
+        },
+    )
+    tr1 = Trace(
+        data=data1,
+        header={
+            "sampling_rate": fs,
+            "seg2": {
+                "CHANNEL_NUMBER": "2",
+                "SOURCE_LOCATION": "0.0",
+                "RECEIVER_LOCATION": "10.0",
+                "DELAY": "-0.250",
+            },
+        },
+    )
+
+    trimmed = stream_to_gather(Stream([tr0, tr1]), file_format="SEG2", trim_pretrigger=True)
+    assert trimmed.n_samples == 350
+    assert int(np.argmax(trimmed.traces[0])) == 20
+    assert int(np.argmax(trimmed.traces[1])) == 35
+    assert trimmed.trace_metadata[0].delay_s == pytest.approx(0.0)
+    assert any("pre-trigger" in w.lower() for w in trimmed.warnings)
+
+    untrimmed = stream_to_gather(Stream([tr0, tr1]), file_format="SEG2", trim_pretrigger=False)
+    assert untrimmed.n_samples == 600
+    assert untrimmed.trace_metadata[0].delay_s == pytest.approx(-0.250)

@@ -25,7 +25,7 @@ class PhysicsFilterConfig:
     monotonicity_tolerance_s: float = 0.0015
     outlier_residual_s: float = 0.0040
     mad_multiplier: float = 3.5
-    local_window_size: int = 7
+    local_window_size: int = 5
     consensus_tolerance_s: float = 0.0045
     min_consensus_fraction: float = 0.45
 
@@ -151,12 +151,21 @@ def _fit_local_robust_reference(
 
     ref = np.empty(n_all, dtype=np.float64)
     for idx, x0 in enumerate(all_offsets_sorted):
-        # Select k_win nearest inliers in offset space
+        # Select k_win nearest inliers in offset space with LOESS tricube distance weights
+        # so sharp Layer-1 -> Layer-2 refraction crossovers do not pull near-offset direct waves
+        # onto the flatter refractor intercept.
         dist = np.abs(inlier_x - x0)
         nbr_order = np.argsort(dist)[:k_win]
         nx = inlier_x[nbr_order]
         nt = inlier_t[nbr_order]
-        nw = inlier_w[nbr_order]
+        nd = dist[nbr_order]
+        max_d = float(np.max(nd))
+        if max_d > 1e-6:
+            u = np.clip(nd / (max_d * 1.05), 0.0, 1.0)
+            dist_w = np.maximum((1.0 - u**3) ** 3, 0.15)
+        else:
+            dist_w = np.ones_like(nd)
+        nw = inlier_w[nbr_order] * dist_w
 
         # Robust local Theil-Sen slope clamped to physical slowness bounds
         slopes: list[float] = []

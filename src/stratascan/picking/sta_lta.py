@@ -25,7 +25,7 @@ class STALTAConfig:
 
     sta_window_s: float = 0.010
     lta_window_s: float = 0.040
-    min_lta_s: float = 0.010
+    min_lta_s: float = 0.0025
     trigger_threshold: float = 4.5
     cf_mode: CharacteristicFunctionMode = "energy"
     allen_weight: float = 3.0
@@ -111,16 +111,31 @@ def compute_sta_lta_curve(
     sta_len = np.maximum(sta_end - idx, 1)
     sta = (csum[sta_end] - csum[idx]) / sta_len
 
-    # Robust noise water level prevents tiny prefix windows from blowing up on silence
-    med_cf = float(np.median(cf))
+    # Unbiased 5th-percentile (p05) noise floor on a 20 ms smoothed energy envelope:
+    # - 20 ms smoothing keeps the p05 chi-squared quantile stable (~0.66*sigma^2 on white noise),
+    #   and scaling by 1.45 yields an approximately unbiased variance estimate (~0.96*sigma^2).
+    # - 5th percentile lands inside quiet pre-arrival noise even on 1 s field records where
+    #   ground roll + coda occupy 90%+ of the trace.
+    n_bg = max(int(round(0.020 * sampling_rate_hz)), n_sta, 16)
+    n_bg = min(n_bg, max(n // 2, 2))
+    bg_end = np.minimum(n, idx + n_bg)
+    bg_len = np.maximum(bg_end - idx, 1)
+    bg_env = (csum[bg_end] - csum[idx]) / bg_len
+    p05_env = float(np.percentile(bg_env, 5.0))
+    med_env = float(np.median(bg_env))
     mean_cf = float(np.mean(cf))
-    floor_ref = med_cf if med_cf > 0.0 else mean_cf
+    floor_ref = 1.45 * p05_env if p05_env > 0.0 else (med_env if med_env > 0.0 else mean_cf)
     water_level = cfg.water_level_ratio * floor_ref + 1e-15
+
+    # Shrink short early prefix LTA windows (idx < n_lta) toward `floor_ref` so
+    # random noise fluctuations at t=2.5-10 ms do not trigger falsely, while genuine
+    # high-SNR near-offset arrivals (t >= 2.5 ms) still trigger immediately.
+    lta_eff = (lta_len * lta + (n_lta - lta_len) * floor_ref) / float(n_lta)
 
     ratio = np.zeros(n, dtype=np.float64)
     valid_end = max(n_min_lta + 1, n - max(n_sta // 2, 1))
     ratio[n_min_lta:valid_end] = sta[n_min_lta:valid_end] / (
-        lta[n_min_lta:valid_end] + water_level
+        lta_eff[n_min_lta:valid_end] + water_level
     )
     return ratio
 
@@ -156,7 +171,9 @@ def pick_trace_sta_lta(
     n_sta = max(int(round(cfg.sta_window_s * sampling_rate_hz)), 2)
 
     if cfg.pick_mode == "first_peak":
-        above = np.flatnonzero(segment >= cfg.trigger_threshold)
+        max_seg = float(np.max(segment))
+        eff_thresh = max(cfg.trigger_threshold, 0.20 * max_seg)
+        above = np.flatnonzero(segment >= eff_thresh)
         if above.size > 0:
             first_cross = int(above[0])
             peak_end = min(segment.size, first_cross + n_sta + 1)

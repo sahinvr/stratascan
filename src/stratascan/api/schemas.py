@@ -13,6 +13,7 @@ from stratascan.preprocessing.filters import DetrendMode, NormalizationMode, Not
 from stratascan.standards.tbdy2018 import SiteSpecialConditions, TBDY2018Report
 
 DataSourceMode = Literal["sample", "synthetic"]
+SampleDatasetName = Literal["sample_refraction_24ch", "real_field_seg2"]
 
 
 class ErrorResponse(BaseModel):
@@ -115,6 +116,7 @@ class PickRequest(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     source: DataSourceMode = "sample"
+    sample_name: SampleDatasetName = "sample_refraction_24ch"
     synthetic: SyntheticPresetParams = Field(default_factory=SyntheticPresetParams)
     filters: FilterParams = Field(default_factory=FilterParams)
     manual_overrides_ms: dict[int, float] = Field(default_factory=dict)
@@ -169,6 +171,7 @@ class SpectrumRequest(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     source: DataSourceMode = "sample"
+    sample_name: SampleDatasetName = "sample_refraction_24ch"
     synthetic: SyntheticPresetParams = Field(default_factory=SyntheticPresetParams)
     filters: FilterParams = Field(default_factory=FilterParams)
     trace_index: int = Field(default=0, ge=0)

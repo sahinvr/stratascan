@@ -214,16 +214,17 @@ def pick_gather_ensemble(
     picker = ml_picker if ml_picker is not None else LightGBMFirstBreakPicker(cfg.ml_config)
 
     prep_causal, prep_zp = preprocess_dual_phase(gather, cfg.prep_config)
-    qc = prep_zp.qc
+    prep_active = prep_zp if cfg.prep_config.zero_phase else prep_causal
+    qc = prep_active.qc
     fs = gather.sampling_rate_hz
     n_traces = gather.n_traces
     n_samples = gather.n_samples
 
     sta_res = pick_gather_sta_lta(
-        prep_zp.gather, config=cfg.sta_lta_config, valid_mask=qc.valid_mask
+        prep_active.gather, config=cfg.sta_lta_config, valid_mask=qc.valid_mask
     )
     aic_res = pick_gather_aic(
-        prep_zp.gather, config=cfg.aic_config, valid_mask=qc.valid_mask
+        prep_active.gather, config=cfg.aic_config, valid_mask=qc.valid_mask
     )
     ml_res = picker.pick_gather(
         gather,
@@ -312,7 +313,7 @@ def pick_gather_ensemble(
                     aic_lo = max(0.0, t_ref - 0.025)
                     aic_hi = min((n_samples - 1) / fs, t_ref + 0.020)
                     _, t_local_aic, _ = pick_trace_aic(
-                        prep_zp.gather.traces[i],
+                        prep_active.gather.traces[i],
                         sampling_rate_hz=fs,
                         config=AICConfig(use_auto_window=False, search_window_s=(aic_lo, aic_hi)),
                     )
@@ -375,8 +376,8 @@ def pick_gather_ensemble(
         p_hi = min(n_samples, sample_idx + 2)
         ml_local_prob = float(np.max(ml_res.probabilities[i, p_lo:p_hi]))
 
-        # Local SNR around final pick
-        snr_i = estimate_local_snr_db(prep_zp.gather.traces[i], t_pick, sampling_rate_hz=fs)
+        # Local SNR around final pick (computed on causal filtered trace to avoid precursor bias)
+        snr_i = estimate_local_snr_db(prep_causal.gather.traces[i], t_pick, sampling_rate_hz=fs)
         local_snr_db[i] = snr_i
         snr_score = float(np.clip((snr_i - 0.0) / 14.0, 0.05, 1.0)) if np.isfinite(snr_i) else 0.3
 

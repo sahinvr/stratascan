@@ -295,3 +295,49 @@ def test_centralized_error_handling_400_422_and_500(client: TestClient) -> None:
     b500 = r500.json()
     assert b500["error_code"] == "internal_server_error"
     assert "sensitive internal detail" not in b500["message"]
+
+
+def test_real_field_seg2_preset_pick_spectrum_and_gzip(client: TestClient) -> None:
+    """Bundled MIT real-field SEG-2 preset must work across /pick (GZip) and /spectrum."""
+    resp_pick = client.post(
+        "/api/v1/pick",
+        json={
+            "source": "sample",
+            "sample_name": "real_field_seg2",
+            "filters": {"zero_phase": False, "notch_freq_hz": 60.0},
+            "include_waveforms": True,
+        },
+        headers={"Accept-Encoding": "gzip"},
+    )
+    assert resp_pick.status_code == 200
+    assert resp_pick.headers.get("content-encoding") == "gzip"
+    body = resp_pick.json()
+    assert body["source_name"] == "refrapy_ex2_shot1.dat"
+    assert body["file_format"] == "SEG2"
+    assert body["n_traces"] == 24
+    assert body["sampling_rate_hz"] == pytest.approx(4000.0)
+    assert body["raw_traces"] is not None
+    assert body["processed_traces"] is not None
+    assert body["ml_probabilities"] is not None
+
+    # Picks must stay on first breaks (5-120 ms) rather than jumping to 250-550 ms ground roll
+    final_ms = [p["final_pick_ms"] for p in body["picks"] if p["final_pick_ms"] is not None]
+    assert len(final_ms) == 24
+    assert min(final_ms) <= 15.0
+    assert max(final_ms) <= 135.0
+
+    resp_spec = client.post(
+        "/api/v1/spectrum",
+        json={
+            "source": "sample",
+            "sample_name": "real_field_seg2",
+            "filters": {"zero_phase": False},
+            "trace_index": 0,
+            "max_freq_hz": 250.0,
+        },
+    )
+    assert resp_spec.status_code == 200
+    spec_body = resp_spec.json()
+    assert spec_body["source_name"] == "refrapy_ex2_shot1.dat"
+    assert len(spec_body["frequencies_hz"]) > 10
+    assert len(spec_body["spectrogram_power_db"]) > 5

@@ -238,3 +238,53 @@ def test_invalid_synthetic_config_raises() -> None:
                 layer_model=LayerModel(velocities_m_s=(300.0,), thicknesses_m=()),
             )
         )
+
+
+def test_synthetic_ground_roll_is_causal_and_higher_amplitude() -> None:
+    """Dispersive ground roll must arrive strictly after first breaks without polluting silence."""
+    base_cfg = SyntheticConfig(
+        n_traces=12,
+        near_offset_m=2.5,
+        receiver_spacing_m=4.0,
+        sampling_rate_hz=2000.0,
+        record_length_s=0.50,
+        snr_db=25.0,
+        add_mains_hum=False,
+        dead_trace_indices=(),
+        corrupted_trace_indices=(),
+        trigger_delay_s=0.015,
+        seed=314,
+    )
+    gr_cfg = SyntheticConfig(
+        n_traces=12,
+        near_offset_m=2.5,
+        receiver_spacing_m=4.0,
+        sampling_rate_hz=2000.0,
+        record_length_s=0.50,
+        snr_db=25.0,
+        add_mains_hum=False,
+        dead_trace_indices=(),
+        corrupted_trace_indices=(),
+        trigger_delay_s=0.015,
+        add_ground_roll=True,
+        ground_roll_velocity_m_s=180.0,
+        ground_roll_freq_hz=22.0,
+        ground_roll_amp_ratio=10.0,
+        seed=314,
+    )
+    syn_clean = generate_synthetic_gather(base_cfg)
+    syn_gr = generate_synthetic_gather(gr_cfg)
+
+    np.testing.assert_allclose(syn_gr.first_breaks_s, syn_clean.first_breaks_s)
+    for i in range(syn_gr.gather.n_traces):
+        fb_idx = int(syn_gr.first_break_samples[i])
+        # Pre-arrival samples must be identical (strict causality of ground roll)
+        np.testing.assert_allclose(
+            syn_gr.gather.traces[i, :fb_idx],
+            syn_clean.gather.traces[i, :fb_idx],
+            atol=1e-12,
+        )
+        # Ground roll must significantly boost peak amplitude relative to body-wave-only trace
+        assert float(np.max(np.abs(syn_gr.gather.traces[i]))) > 3.0 * float(
+            np.max(np.abs(syn_clean.gather.traces[i]))
+        )

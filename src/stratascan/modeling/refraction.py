@@ -520,6 +520,11 @@ def fit_refraction_model(
     ss_tot = float(np.sum((t - np.mean(t)) ** 2))
     r_squared = float(1.0 - (np.sum(residuals * residuals) / ss_tot)) if ss_tot > 1e-18 else 1.0
 
+    warnings_list.append(
+        "1D single-shot refraction assumes horizontal layers with monotonically increasing "
+        "velocity with depth; dipping interfaces yield apparent velocities and low-velocity "
+        "inversions (hidden layers) cannot be resolved without reciprocal/borehole data."
+    )
     if wave_type == "P":
         warnings_list.append(
             "P-wave refraction yields Vp only; Vs30 requires direct SH-wave or MASW Vs data."

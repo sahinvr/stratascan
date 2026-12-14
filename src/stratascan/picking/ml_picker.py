@@ -48,7 +48,9 @@ class MLPickerConfig:
 
     model_path: Path = DEFAULT_MODEL_PATH
     smooth_sigma_samples: float = 1.0
-    min_pick_time_s: float = 0.008
+    min_pick_time_s: float = 0.0025
+    onset_prob_threshold: float = 0.40
+    onset_peak_window_s: float = 0.012
     search_window_s: tuple[float, float] | None = None
 
 
@@ -108,6 +110,26 @@ class TrainingSummary:
     feature_names: tuple[str, ...]
 
 
+def _select_first_onset_idx(
+    probs: NDArray[np.float64],
+    lo: int,
+    hi: int,
+    sampling_rate_hz: float,
+    cfg: MLPickerConfig,
+) -> int:
+    """Pick the FIRST high-probability onset peak (preventing jumps to later ground roll)."""
+    window = probs[lo:hi]
+    max_p = float(np.max(window))
+    eff_thresh = max(cfg.onset_prob_threshold, 0.55 * max_p)
+    above = np.flatnonzero(window >= eff_thresh)
+    if above.size > 0:
+        first_cross = int(above[0])
+        peak_span = max(int(round(cfg.onset_peak_window_s * sampling_rate_hz)), 3)
+        local_end = min(window.size, first_cross + peak_span + 1)
+        return lo + first_cross + int(np.argmax(window[first_cross:local_end]))
+    return lo + int(np.argmax(window))
+
+
 def _smooth_probabilities(probs: NDArray[np.float64], sigma_samples: float) -> NDArray[np.float64]:
     """Apply a tiny symmetric kernel to suppress 1-sample probability jitter."""
     if sigma_samples <= 0.0 or probs.size < 3:
@@ -121,6 +143,7 @@ def _sample_trace_training_points(
     true_idx: int,
     sampling_rate_hz: float,
     rng: np.random.Generator,
+    ground_roll_idx: int | None = None,
 ) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]]:
     """Sample balanced onset positives plus hard precursor, coda, and background negatives."""
     n_samples = features.shape[0]
@@ -167,6 +190,18 @@ def _sample_trace_training_points(
             indices.append(int(idx))
             labels.append(0.0)
             weights.append(1.5)
+
+    # Hard ground-roll negatives so LightGBM learns to output P ~ 0 on surface waves
+    if ground_roll_idx is not None:
+        gr_lo = max(true_idx + 4, ground_roll_idx - int(round(0.015 * sampling_rate_hz)))
+        gr_hi = min(n_samples, ground_roll_idx + int(round(0.060 * sampling_rate_hz)))
+        if gr_hi > gr_lo:
+            gr_pool = np.arange(gr_lo, gr_hi, dtype=np.int64)
+            n_gr = min(10, gr_pool.size)
+            for idx in rng.choice(gr_pool, size=n_gr, replace=False):
+                indices.append(int(idx))
+                labels.append(0.0)
+                weights.append(2.5)
 
     # Random background negatives across the rest of the trace
     excluded = set(range(max(0, true_idx - 2), min(n_samples, true_idx + 3)))
@@ -216,18 +251,32 @@ def _generate_split_dataset(
         v3 = float(rng.uniform(max(v2 + 500.0, 2000.0), 3500.0))
         h1 = float(rng.uniform(2.5, 6.5))
         h2 = float(rng.uniform(6.0, 14.0))
-        dom_freq = float(rng.uniform(42.0, 88.0))
+        dom_freq = float(rng.uniform(42.0, 95.0))
         hum_ratio = float(rng.uniform(0.0, 0.25))
-        trigger_delay = float(rng.uniform(0.012, 0.025))
         use_attenuation = bool(g_idx % 5 != 0)
+        # 50% of training gathers include realistic dispersive surface-wave ground roll
+        # and varied sampling rates (1000/2000/4000 Hz) + early near-offset trigger delays.
+        use_ground_roll = bool(g_idx % 2 == 1)
+        fs_choices = (1000.0, 2000.0, 4000.0)
+        fs_hz = float(fs_choices[g_idx % len(fs_choices)]) if use_ground_roll else 2000.0
+        trigger_delay = (
+            float(rng.uniform(0.0, 0.018)) if use_ground_roll else float(rng.uniform(0.012, 0.025))
+        )
+        spacing_m = (
+            float(rng.uniform(2.0, 5.0)) if use_ground_roll else float(rng.uniform(1.5, 2.5))
+        )
+        rec_len_s = 0.50 if use_ground_roll else 0.25
+        gr_vel = float(rng.uniform(140.0, 260.0))
+        gr_freq = float(rng.uniform(14.0, 32.0))
+        gr_ratio = float(rng.uniform(4.0, 16.0))
 
         syn = generate_synthetic_gather(
             SyntheticConfig(
                 n_traces=n_traces,
                 near_offset_m=float(rng.uniform(1.5, 3.0)),
-                receiver_spacing_m=float(rng.uniform(1.5, 2.5)),
-                sampling_rate_hz=2000.0,
-                record_length_s=0.25,
+                receiver_spacing_m=spacing_m,
+                sampling_rate_hz=fs_hz,
+                record_length_s=rec_len_s,
                 layer_model=LayerModel(velocities_m_s=(v1, v2, v3), thicknesses_m=(h1, h2)),
                 wavelet_type=wavelet,
                 dominant_freq_hz=dom_freq,
@@ -239,6 +288,10 @@ def _generate_split_dataset(
                 dead_trace_probability=0.04,
                 corrupted_trace_probability=0.04,
                 trigger_delay_s=trigger_delay,
+                add_ground_roll=use_ground_roll,
+                ground_roll_velocity_m_s=gr_vel,
+                ground_roll_freq_hz=gr_freq,
+                ground_roll_amp_ratio=gr_ratio,
                 # Strictly disjoint per-gather seed space: split_seed * 1000 + g_idx + 1
                 seed=int(split_seed * 1000 + g_idx + 1),
             )
@@ -255,8 +308,15 @@ def _generate_split_dataset(
                 sampling_rate_hz=syn.gather.sampling_rate_hz,
             )
             true_idx = int(syn.first_break_samples[i])
+            gr_idx: int | None = None
+            if use_ground_roll:
+                t_gr = max(
+                    float(syn.first_breaks_s[i]) + 0.018,
+                    trigger_delay + float(syn.gather.offsets_m[i]) / gr_vel,
+                )
+                gr_idx = int(round(t_gr * syn.gather.sampling_rate_hz))
             xs, ys, ws = _sample_trace_training_points(
-                feats, true_idx, syn.gather.sampling_rate_hz, rng
+                feats, true_idx, syn.gather.sampling_rate_hz, rng, ground_roll_idx=gr_idx
             )
             if xs.shape[0] > 0:
                 x_chunks.append(xs)
@@ -343,15 +403,16 @@ def train_lightgbm_picker(config: TrainingConfig | None = None) -> TrainingSumma
 
     # Evaluate validation picking error on full held-out validation traces
     errors_ms: list[float] = []
-    min_idx = int(round(0.008 * 2000.0))
+    eval_cfg = MLPickerConfig()
     for feats, true_s, fs in val_traces:
         probs = np.asarray(
             booster.predict(feats, num_iteration=booster.best_iteration),
             dtype=np.float64,
         )
-        probs = _smooth_probabilities(probs, sigma_samples=1.0)
-        probs[:min_idx] = 0.0
-        pred_s = int(np.argmax(probs)) / fs
+        probs = _smooth_probabilities(probs, sigma_samples=eval_cfg.smooth_sigma_samples)
+        lo_val = max(int(round(eval_cfg.min_pick_time_s * fs)), 0)
+        best_idx = _select_first_onset_idx(probs, lo_val, probs.size, fs, eval_cfg)
+        pred_s = best_idx / fs
         errors_ms.append((pred_s - true_s) * 1000.0)
 
     abs_err = np.abs(np.asarray(errors_ms, dtype=np.float64))
@@ -494,9 +555,9 @@ class LightGBMFirstBreakPicker:
                 trace_probs = np.clip(trace_probs, 0.0, 1.0)
                 probs_matrix[tr_idx] = trace_probs
 
-                window = trace_probs[lo_global:hi_global]
-                best_local = int(np.argmax(window))
-                best_idx = lo_global + best_local
+                best_idx = _select_first_onset_idx(
+                    trace_probs, lo_global, hi_global, fs, self.config
+                )
                 pick_samples[tr_idx] = best_idx
                 pick_times[tr_idx] = best_idx / fs
                 scores[tr_idx] = float(trace_probs[best_idx])

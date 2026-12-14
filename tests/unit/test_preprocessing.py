@@ -166,3 +166,35 @@ def test_preprocessing_config_validation() -> None:
 
     with pytest.raises(ValueError, match="Nyquist"):
         bandpass_filter(np.ones(100), sampling_rate_hz=200.0, lowcut_hz=10.0, highcut_hz=120.0)
+
+
+def test_harmonic_notch_preserves_quiet_prearrival_under_loud_ground_roll() -> None:
+    """Quiet-weighted harmonic notch must NOT inject 50 Hz precursors when no mains hum exists."""
+    fs = 2000.0
+    n = 2000  # 1.0 s record
+    t = np.arange(n, dtype=np.float64) / fs
+    rng = np.random.default_rng(123)
+
+    # Quiet pre-arrival noise (RMS ~ 0.002) followed by a huge broadband ground-roll burst at 0.3 s
+    trace = rng.normal(0.0, 0.002, size=n)
+    burst_env = np.exp(-0.5 * ((t - 0.35) / 0.04) ** 2)
+    burst_wave = np.sin(2.0 * np.pi * 25.0 * t) + 0.4 * np.sin(2.0 * np.pi * 50.0 * t)
+    trace += 10.0 * burst_env * burst_wave
+
+    pre_rms_before = float(np.sqrt(np.mean(trace[:160] ** 2)))
+    filtered = notch_filter(trace, sampling_rate_hz=fs, notch_freq_hz=50.0, method="harmonic")
+    pre_rms_after = float(np.sqrt(np.mean(filtered[:160] ** 2)))
+
+    # Pre-arrival silence must remain virtually untouched (no fake 50 Hz leakage!)
+    assert pre_rms_after <= pre_rms_before * 1.15
+
+    # Meanwhile, genuine stationary 50 Hz mains hum MUST still be strongly attenuated (>15 dB)
+    hum = 0.25 * np.sin(2.0 * np.pi * 50.0 * t + 0.7)
+    trace_with_hum = trace + hum
+    filtered_hum = notch_filter(
+        trace_with_hum, sampling_rate_hz=fs, notch_freq_hz=50.0, method="harmonic"
+    )
+    pre_hum_before = float(np.sqrt(np.mean(trace_with_hum[:160] ** 2)))
+    pre_hum_after = float(np.sqrt(np.mean(filtered_hum[:160] ** 2)))
+    attenuation_db = 20.0 * np.log10(pre_hum_before / max(pre_hum_after, 1e-12))
+    assert attenuation_db >= 15.0

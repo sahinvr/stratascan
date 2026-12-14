@@ -141,6 +141,8 @@ def test_strict_wave_type_separation_p_vs_sh_and_empirical_flag() -> None:
     assert p_model.wave_type == "P"
     assert p_model.is_measured_vs is False
     assert p_model.is_empirical_estimate is False
+    assert any("horizontal layers" in w.lower() for w in p_model.warnings)
+    assert any("horizontal layers" in w.lower() for w in sh_model.warnings)
     for layer in p_model.layers:
         assert layer.vp_m_s == pytest.approx(layer.velocity_m_s)
         assert layer.vs_m_s is None

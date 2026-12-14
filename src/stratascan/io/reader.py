@@ -277,6 +277,7 @@ def read_seismic_file(
     file_format: SeismicFileFormat | None = None,
     max_file_size_mb: float = 100.0,
     allow_all_dead: bool = False,
+    trim_pretrigger: bool = True,
 ) -> SeismicGather:
     """Read and validate a SEG-Y or SEG-2 file into a `SeismicGather`.
 
@@ -322,6 +323,7 @@ def read_seismic_file(
         file_format=fmt,
         source_path=file_path,
         allow_all_dead=allow_all_dead,
+        trim_pretrigger=trim_pretrigger,
     )
 
 
@@ -331,6 +333,7 @@ def stream_to_gather(
     file_format: GatherFormat,
     source_path: Path | None = None,
     allow_all_dead: bool = False,
+    trim_pretrigger: bool = True,
 ) -> SeismicGather:
     """Validate an ObsPy `Stream` and convert it to a `SeismicGather`."""
     if len(stream) == 0:
@@ -378,6 +381,36 @@ def stream_to_gather(
         metadata_list.append(meta)
         offsets_list.append(meta.offset_m if meta.offset_m is not None else float("nan"))
 
+    traces_matrix = np.vstack(trace_rows)
+
+    # Trim uniform negative SEG-2/SEG-Y pre-trigger recording delay (e.g. DELAY = -0.500 s)
+    # so sample index 0 aligns with shot trigger time t = 0.0 s.
+    if trim_pretrigger and metadata_list:
+        delays = [m.delay_s for m in metadata_list]
+        first_delay = delays[0]
+        if first_delay < -1e-6 and all(np.isclose(d, first_delay, atol=1e-4) for d in delays):
+            pre_samples = int(round(-first_delay * ref_sr))
+            if 0 < pre_samples < traces_matrix.shape[1] - 16:
+                traces_matrix = np.ascontiguousarray(traces_matrix[:, pre_samples:])
+                updated_meta: list[TraceMetadata] = []
+                for idx, m in enumerate(metadata_list):
+                    updated_meta.append(
+                        TraceMetadata(
+                            channel_index=m.channel_index,
+                            channel_number=m.channel_number,
+                            offset_m=m.offset_m,
+                            receiver_x_m=m.receiver_x_m,
+                            source_x_m=m.source_x_m,
+                            delay_s=0.0,
+                            is_dead=_is_trace_dead(traces_matrix[idx]),
+                        )
+                    )
+                metadata_list = updated_meta
+                warnings_list.append(
+                    f"Trimmed {pre_samples} pre-trigger sample(s) ({-first_delay:.3f} s) from "
+                    f"uniform negative DELAY header so t=0 aligns with shot trigger."
+                )
+
     dead_indices = [m.channel_index for m in metadata_list if m.is_dead]
     if dead_indices:
         if len(dead_indices) == len(metadata_list) and not allow_all_dead:
@@ -389,8 +422,6 @@ def stream_to_gather(
     offsets_arr = np.asarray(offsets_list, dtype=np.float64)
     if not np.all(np.isfinite(offsets_arr)):
         warnings_list.append("One or more traces are missing offset geometry headers.")
-
-    traces_matrix = np.vstack(trace_rows)
 
     logger.info(
         "seismic_gather_loaded",

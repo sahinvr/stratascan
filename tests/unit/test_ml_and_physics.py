@@ -8,7 +8,12 @@ import numpy as np
 import pytest
 
 from stratascan.io.reader import read_seismic_file
-from stratascan.io.synthetic import SyntheticConfig, WaveletType, generate_synthetic_gather
+from stratascan.io.synthetic import (
+    LayerModel,
+    SyntheticConfig,
+    WaveletType,
+    generate_synthetic_gather,
+)
 from stratascan.picking.ensemble import (
     EnsembleConfig,
     estimate_local_snr_db,
@@ -239,3 +244,44 @@ def test_sample_segy_consistency_with_hybrid_ensemble() -> None:
 
     # High overall confidence on clean 15 dB sample gather
     assert float(np.mean(res.confidence_scores[valid_idx])) >= 0.65
+
+
+def test_hybrid_ensemble_resists_loud_ground_roll_and_early_near_offset() -> None:
+    """Hybrid+Physics must pick true first breaks under 10x louder dispersive ground roll."""
+    syn = generate_synthetic_gather(
+        SyntheticConfig(
+            n_traces=20,
+            near_offset_m=2.5,
+            receiver_spacing_m=4.0,
+            sampling_rate_hz=2000.0,
+            record_length_s=0.50,
+            layer_model=LayerModel(
+                velocities_m_s=(420.0, 1450.0, 2800.0),
+                thicknesses_m=(5.5, 11.0),
+            ),
+            wavelet_type="minimum_phase",
+            dominant_freq_hz=60.0,
+            snr_db=14.0,
+            add_mains_hum=False,
+            apply_far_offset_attenuation=True,
+            dead_trace_indices=(8,),
+            corrupted_trace_indices=(),
+            trigger_delay_s=0.0,  # Near-offset arrival ~6.0 ms (<10 ms!)
+            add_ground_roll=True,
+            ground_roll_velocity_m_s=185.0,
+            ground_roll_freq_hz=20.0,
+            ground_roll_amp_ratio=10.0,
+            seed=909,
+        )
+    )
+    assert float(syn.first_breaks_s[0]) < 0.010
+
+    res = pick_gather_ensemble(syn.gather)
+    healthy = res.valid_mask
+    err_ms = np.abs(res.pick_times_s[healthy] - syn.first_breaks_s[healthy]) * 1000.0
+
+    # Must stay tightly locked onto the first break, not the 10x louder surface wave
+    assert float(np.mean(err_ms)) <= 2.5
+    assert float(np.median(err_ms)) <= 2.0
+    # Even the early <10 ms near-offset channel must be picked accurately
+    assert float(abs(res.pick_times_s[0] - syn.first_breaks_s[0]) * 1000.0) <= 3.0

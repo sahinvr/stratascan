@@ -69,6 +69,7 @@ data/raw/*
 !data/sample/*.sgy
 !data/sample/*.segy
 !data/sample/*.sg2
+!data/sample/*.dat
 
 # Trained ML model binaries & checkpoints (allow lightweight shipped LightGBM artifact <5 MB)
 models/*

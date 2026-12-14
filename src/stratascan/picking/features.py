@@ -17,7 +17,7 @@ from numpy.typing import NDArray
 from scipy import ndimage
 
 from stratascan.io.reader import SeismicGather
-from stratascan.picking.aic import AICConfig, compute_aic_curve
+from stratascan.picking.aic import AICConfig, _resolve_aic_window, compute_aic_curve
 from stratascan.picking.sta_lta import STALTAConfig, compute_sta_lta_curve
 from stratascan.preprocessing.filters import (
     PreprocessedGather,
@@ -60,11 +60,11 @@ FEATURE_NAMES: tuple[str, ...] = (
     "zp_abs_over_bwd_rms",
     "c_fwd_peak_over_bwd_peak",
     "zp_fwd_peak_over_bwd_peak",
-    # Cumulative & ahead energy fractions
-    "c_cum_energy_frac",
-    "zp_cum_energy_frac",
-    "c_ahead_energy_frac",
-    "zp_ahead_energy_frac",
+    # Causal first-onset vs running-maximum features (invariant to loud later ground roll)
+    "c_prior_runmax_over_bg",
+    "zp_prior_runmax_over_bg",
+    "c_fwd_over_runmax",
+    "zp_fwd_over_runmax",
     # Windowed Maeda AIC prominence features
     "c_aic_prominence",
     "zp_aic_prominence",
@@ -160,14 +160,7 @@ def _aic_features(
     n = trace.size
     cfg = AICConfig()
     margin = max(int(round(cfg.min_margin_s * sampling_rate_hz)), 4)
-
-    env_samples = max(int(round(cfg.envelope_window_s * sampling_rate_hz)), 3)
-    energy_env = ndimage.uniform_filter1d(trace * trace, size=env_samples, mode="nearest")
-    peak_idx = int(np.argmax(energy_env))
-    pre_samples = max(int(round(cfg.pre_peak_window_s * sampling_rate_hz)), margin * 2)
-    post_samples = max(int(round(cfg.post_peak_window_s * sampling_rate_hz)), margin * 2)
-    lo = max(0, peak_idx - pre_samples)
-    hi = min(n, peak_idx + post_samples)
+    lo, hi = _resolve_aic_window(trace, sampling_rate_hz=sampling_rate_hz, cfg=cfg)
     if hi - lo <= 2 * margin + 4:
         lo, hi = 0, n
 
@@ -214,16 +207,16 @@ def extract_trace_features(
 
     fs = float(sampling_rate_hz)
 
-    # Multi-scale STA/LTA on causal & zero-phase traces
+    # Multi-scale STA/LTA on causal & zero-phase traces (early-arrival safe min_lta_s=2.5 ms)
     stalta_cfgs = (
         STALTAConfig(
-            sta_window_s=0.004, lta_window_s=0.025, min_lta_s=0.008, water_level_ratio=0.20
+            sta_window_s=0.004, lta_window_s=0.025, min_lta_s=0.0025, water_level_ratio=0.20
         ),
         STALTAConfig(
-            sta_window_s=0.010, lta_window_s=0.045, min_lta_s=0.010, water_level_ratio=0.25
+            sta_window_s=0.010, lta_window_s=0.045, min_lta_s=0.0025, water_level_ratio=0.25
         ),
         STALTAConfig(
-            sta_window_s=0.020, lta_window_s=0.080, min_lta_s=0.010, water_level_ratio=0.25
+            sta_window_s=0.020, lta_window_s=0.080, min_lta_s=0.0025, water_level_ratio=0.25
         ),
     )
     c_sl_s, c_sl_m, c_sl_l = (
@@ -237,14 +230,14 @@ def extract_trace_features(
         STALTAConfig(
             sta_window_s=0.006,
             lta_window_s=0.030,
-            min_lta_s=0.008,
+            min_lta_s=0.0025,
             cf_mode="allen",
             water_level_ratio=0.20,
         ),
         STALTAConfig(
             sta_window_s=0.014,
             lta_window_s=0.060,
-            min_lta_s=0.010,
+            min_lta_s=0.0025,
             cf_mode="allen",
             water_level_ratio=0.25,
         ),
@@ -273,10 +266,16 @@ def extract_trace_features(
     n_50ms = max(int(round(0.050 * fs)), 8)
     n_80ms = max(int(round(0.080 * fs)), 10)
 
-    c_med_rms = max(float(np.sqrt(np.median(c_sq))), 1e-9)
-    z_med_rms = max(float(np.sqrt(np.median(z_sq))), 1e-9)
-    c_eps = 0.1 * c_med_rms + 1e-12
-    z_eps = 0.1 * z_med_rms + 1e-12
+    # 5th-percentile (p05) of 10 ms smoothed local energy tracks true pre-arrival noise RMS
+    # on both white-noise traces (~0.73*sigma) and long field records with brief quiet prefixes.
+    c_env10 = _window_sums(c_sq, n_10ms, forward=True)
+    z_env10 = _window_sums(z_sq, n_10ms, forward=True)
+    c_p05 = float(np.sqrt(np.percentile(c_env10, 5.0)))
+    z_p05 = float(np.sqrt(np.percentile(z_env10, 5.0)))
+    c_bg_rms = max(c_p05 if c_p05 > 0.0 else float(np.sqrt(np.median(c_env10))), 1e-9)
+    z_bg_rms = max(z_p05 if z_p05 > 0.0 else float(np.sqrt(np.median(z_env10))), 1e-9)
+    c_eps = 0.1 * c_bg_rms + 1e-12
+    z_eps = 0.1 * z_bg_rms + 1e-12
 
     c_fwd_5 = np.sqrt(np.maximum(_window_sums(c_sq, n_5ms, forward=True), 0.0))
     c_fwd_12 = np.sqrt(np.maximum(_window_sums(c_sq, n_12ms, forward=True), 0.0))
@@ -304,10 +303,10 @@ def extract_trace_features(
     z_fwd_6 = np.sqrt(np.maximum(_window_sums(z_sq, n_6ms, forward=True), 0.0))
     z_fwd_15 = np.sqrt(np.maximum(_window_sums(z_sq, n_15ms, forward=True), 0.0))
 
-    c_rel_s = np.log1p(c_fwd_6 / c_med_rms)
-    c_rel_m = np.log1p(c_fwd_15 / c_med_rms)
-    z_rel_s = np.log1p(z_fwd_6 / z_med_rms)
-    z_rel_m = np.log1p(z_fwd_15 / z_med_rms)
+    c_rel_s = np.log1p(c_fwd_6 / c_bg_rms)
+    c_rel_m = np.log1p(c_fwd_15 / c_bg_rms)
+    z_rel_s = np.log1p(z_fwd_6 / z_bg_rms)
+    z_rel_m = np.log1p(z_fwd_15 / z_bg_rms)
 
     c_abs_ratio = np.log1p(c_abs / (c_bwd_25 + c_eps))
     z_abs_ratio = np.log1p(z_abs / (z_bwd_25 + z_eps))
@@ -315,12 +314,16 @@ def extract_trace_features(
     c_pk_ratio = np.log1p(_forward_max(c_abs, n_10ms) / (_backward_max(c_abs, n_25ms) + c_eps))
     z_pk_ratio = np.log1p(_forward_max(z_abs, n_10ms) / (_backward_max(z_abs, n_25ms) + z_eps))
 
-    c_total_e = max(float(np.sum(c_sq)), 1e-15)
-    z_total_e = max(float(np.sum(z_sq)), 1e-15)
-    c_cum_e = np.cumsum(c_sq) / c_total_e
-    z_cum_e = np.cumsum(z_sq) / z_total_e
-    c_ahead_e = (_window_sums(c_sq, n_12ms, forward=True) * n_12ms) / c_total_e
-    z_ahead_e = (_window_sums(z_sq, n_12ms, forward=True) * n_12ms) / z_total_e
+    # Running-maximum backward RMS: near 0 before first arrival, high after first arrival
+    # -> distinguishes the FIRST arrival from 10-30x louder later surface waves (ground roll)
+    c_bwd_12 = np.sqrt(np.maximum(_window_sums(c_sq, n_12ms, forward=False), 0.0))
+    z_bwd_12 = np.sqrt(np.maximum(_window_sums(z_sq, n_12ms, forward=False), 0.0))
+    c_runmax = np.maximum.accumulate(c_bwd_12)
+    z_runmax = np.maximum.accumulate(z_bwd_12)
+    c_prior_runmax = np.log1p(c_runmax / (c_bg_rms + c_eps))
+    z_prior_runmax = np.log1p(z_runmax / (z_bg_rms + z_eps))
+    c_fwd_over_runmax = np.log1p(c_fwd_12 / (c_runmax + c_eps))
+    z_fwd_over_runmax = np.log1p(z_fwd_12 / (z_runmax + z_eps))
 
     c_aic_prom, c_aic_dist = _aic_features(xc, fs)
     z_aic_prom, z_aic_dist = _aic_features(xz, fs)
@@ -360,10 +363,10 @@ def extract_trace_features(
             z_abs_ratio,
             c_pk_ratio,
             z_pk_ratio,
-            c_cum_e,
-            z_cum_e,
-            c_ahead_e,
-            z_ahead_e,
+            c_prior_runmax,
+            z_prior_runmax,
+            c_fwd_over_runmax,
+            z_fwd_over_runmax,
             c_aic_prom,
             z_aic_prom,
             c_aic_dist,

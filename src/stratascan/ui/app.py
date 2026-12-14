@@ -50,13 +50,23 @@ from stratascan.viz.seismic_plots import (
 )
 from stratascan.viz.spectral import AverageSpectrumResult
 
-PresetId = Literal["sample", "urban", "sh"]
+PresetId = Literal["sample", "real_field", "urban", "sh"]
 
 
 def _preset_payload(preset_id: PresetId) -> tuple[dict[str, Any], WaveType, str]:
     """Return `(base_pick_payload, default_wave_type, preset_signature)` for 1-click demos."""
     if preset_id == "sample":
-        return {"source": "sample"}, "P", "preset:sample"
+        return (
+            {"source": "sample", "sample_name": "sample_refraction_24ch"},
+            "P",
+            "preset:sample",
+        )
+    if preset_id == "real_field":
+        return (
+            {"source": "sample", "sample_name": "real_field_seg2"},
+            "P",
+            "preset:real_field",
+        )
     if preset_id == "urban":
         return (
             {
@@ -387,12 +397,17 @@ def main() -> None:
     except (APIConnectionError, APIRequestError):
         api_online = False
 
-    # --- Sidebar: 3 One-Click Demo Scenarios + Input + Filters + Display ---
+    # --- Sidebar: 4 One-Click Demo Scenarios + Input + Filters + Display ---
     with st.sidebar:
         st.markdown(f"### {t('sidebar_presets', lang)}")
         if st.button(t("preset_sample", lang), use_container_width=True, key="btn_preset_sample"):
             st.session_state["source_mode"] = "preset"
             st.session_state["active_preset"] = "sample"
+        if st.button(
+            t("preset_real_field", lang), use_container_width=True, key="btn_preset_real_field"
+        ):
+            st.session_state["source_mode"] = "preset"
+            st.session_state["active_preset"] = "real_field"
         if st.button(t("preset_urban", lang), use_container_width=True, key="btn_preset_urban"):
             st.session_state["source_mode"] = "preset"
             st.session_state["active_preset"] = "urban"
@@ -478,13 +493,33 @@ def main() -> None:
         st.divider()
         st.markdown(f"#### {t('sidebar_filters', lang)}")
         bp_low, bp_high = st.slider(t("bandpass_label", lang), 5.0, 300.0, (15.0, 180.0), 5.0)
-        notch_on = st.checkbox(t("notch_label", lang), value=True)
-        zero_phase_on = st.checkbox(t("zero_phase_label", lang), value=True)
+        notch_labels = {
+            "off": t("notch_off", lang),
+            "50": t("notch_50", lang),
+            "60": t("notch_60", lang),
+        }
+        notch_choice = st.radio(
+            t("notch_label", lang),
+            options=["off", "50", "60"],
+            format_func=lambda k: notch_labels[k],
+            index=1,
+            horizontal=True,
+        )
+        notch_freq_val: float | None = (
+            50.0 if notch_choice == "50" else (60.0 if notch_choice == "60" else None)
+        )
+        # Default to causal filtering on real field SEG-2 shots to eliminate zero-phase precursors
+        default_zp = source_signature != "preset:real_field"
+        zero_phase_on = st.checkbox(
+            t("zero_phase_label", lang),
+            value=default_zp,
+            key=f"zero_phase_{source_signature}",
+        )
         agc_on = st.checkbox(t("agc_label", lang), value=False)
 
         filters_dict: dict[str, Any] = {
             "detrend_mode": "linear",
-            "notch_freq_hz": 50.0 if notch_on else None,
+            "notch_freq_hz": notch_freq_val,
             "notch_harmonics": [1, 3],
             "notch_method": "harmonic",
             "bandpass_low_hz": float(bp_low),
@@ -606,12 +641,15 @@ def main() -> None:
     max_record_ms = ((n_samples - 1) / fs) * 1000.0
 
     with st.sidebar:
+        max_rec_round = float(round(max_record_ms, 1))
+        default_t_max = min(350.0, max_rec_round) if max_rec_round > 400.0 else max_rec_round
         time_win_ms = st.slider(
             t("time_window_label", lang),
             0.0,
-            float(round(max_record_ms, 1)),
-            (0.0, float(round(max_record_ms, 1))),
+            max_rec_round,
+            (0.0, default_t_max),
             5.0,
+            key=f"time_win_{source_signature}",
         )
 
     # Ensure selected_trace is in bounds
@@ -695,7 +733,9 @@ def main() -> None:
 
     # Dynamic tab labels embedding live status badges (no extra vertical pipeline chrome)
     picked_cnt = sum(1 for p in active_pick["picks"] if p.get("final_pick_ms") is not None)
-    notch_badge = "50 Hz ✓" if notch_on else "50 Hz —"
+    notch_badge = (
+        f"{int(notch_freq_val)} Hz ✓" if notch_freq_val is not None else "Notch —"
+    )
     if current_report is not None:
         tbdy_badge_lbl = str(current_report["report"]["classification"]["soil_class"])
     elif wave_type == "P":
@@ -969,7 +1009,11 @@ def main() -> None:
             st.error(f"Spectrum API error: {exc}")
             spec_resp = None
 
-        xai_summary = build_xai_picking_summary(active_pick, notch_enabled=notch_on, lang=lang)
+        xai_summary = build_xai_picking_summary(
+            active_pick,
+            notch_enabled=notch_freq_val is not None,
+            lang=lang,
+        )
         st.markdown(
             build_xai_card_html(t("xai_card_title", lang), xai_summary),
             unsafe_allow_html=True,

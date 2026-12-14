@@ -196,16 +196,65 @@ def notch_filter(
         return result[0] if was_1d else result
 
     if method == "harmonic":
-        t = np.arange(arr.shape[1], dtype=np.float64) / sampling_rate_hz
-        basis_cols: list[NDArray[np.float64]] = []
+        n_samples = arr.shape[1]
+        duration_s = n_samples / sampling_rate_hz
+        t = np.arange(n_samples, dtype=np.float64) / sampling_rate_hz
+        # Flanking frequency offsets strictly outside the Dirichlet main lobe (width ~ 2/T)
+        df1 = max(4.0, 2.0 / max(duration_s, 1e-6))
+        df2 = max(8.0, 3.5 / max(duration_s, 1e-6))
+
+        # Precompute cosine/sine basis vectors for each target harmonic and its flanking bands
+        freq_bases: list[tuple[float, NDArray[np.float64], list[NDArray[np.float64]]]] = []
         for freq in target_freqs:
             omega_t = 2.0 * np.pi * freq * t
-            basis_cols.append(np.cos(omega_t))
-            basis_cols.append(np.sin(omega_t))
-        design = np.column_stack(basis_cols)
-        # Solve least-squares sinusoidal amplitudes for all traces simultaneously
-        coeffs, _, _, _ = np.linalg.lstsq(design, arr.T, rcond=None)
-        filtered = arr - (design @ coeffs).T
+            target_b = np.column_stack((np.cos(omega_t), np.sin(omega_t)))
+            flanks: list[NDArray[np.float64]] = []
+            for f_flank in (freq - df2, freq - df1, freq + df1, freq + df2):
+                if 2.0 < f_flank < nyquist - 2.0:
+                    w_f = 2.0 * np.pi * f_flank * t
+                    flanks.append(np.column_stack((np.cos(w_f), np.sin(w_f))))
+            freq_bases.append((freq, target_b, flanks))
+
+        filtered = arr.copy()
+        for i in range(arr.shape[0]):
+            trace = arr[i]
+            if float(np.ptp(trace)) == 0.0:
+                continue
+
+            # Robust quiet-sample weighting: downweight transient high-amplitude seismic/ground-roll
+            # bursts so stationary mains hum is estimated without leaking fake 50 Hz precursors
+            # into quiet pre-arrival windows.
+            centered = trace - float(np.median(trace))
+            abs_c = np.abs(centered)
+            mad_scale = max(1.4826 * float(np.median(abs_c)), 1e-12)
+            weights = 1.0 / (1.0 + (abs_c / (3.0 * mad_scale)) ** 4)
+            sqrt_w = np.sqrt(weights)
+            w_trace = sqrt_w * centered
+
+            active_cols: list[NDArray[np.float64]] = []
+            for _, target_b, flanks in freq_bases:
+                wb = target_b * sqrt_w[:, np.newaxis]
+                coeff, _, _, _ = np.linalg.lstsq(wb, w_trace, rcond=None)
+                target_power = float(np.sum(coeff * coeff))
+
+                # Narrowband line-noise gate: subtract only if the harmonic rises clearly
+                # above neighboring broadband seismic energy (prominence >= 4.0 -> +6 dB).
+                if flanks:
+                    flank_powers: list[float] = []
+                    for fb in flanks:
+                        wfb = fb * sqrt_w[:, np.newaxis]
+                        fc, _, _, _ = np.linalg.lstsq(wfb, w_trace, rcond=None)
+                        flank_powers.append(float(np.sum(fc * fc)))
+                    ref_power = float(np.median(flank_powers))
+                    if target_power < 4.0 * ref_power:
+                        continue
+                active_cols.append(target_b)
+
+            if active_cols:
+                design = np.hstack(active_cols)
+                w_design = design * sqrt_w[:, np.newaxis]
+                coeffs, _, _, _ = np.linalg.lstsq(w_design, w_trace, rcond=None)
+                filtered[i] = trace - (design @ coeffs)
     elif method == "iir":
         filtered = arr.copy()
         for freq in target_freqs:

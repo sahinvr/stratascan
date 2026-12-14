@@ -90,6 +90,12 @@ class SyntheticConfig:
     # Optional pre-trigger static offset (seconds) added to all arrival times
     trigger_delay_s: float = 0.015
 
+    # Optional realistic dispersive Rayleigh surface wave (ground roll) arriving after P-wave
+    add_ground_roll: bool = False
+    ground_roll_velocity_m_s: float = 200.0
+    ground_roll_freq_hz: float = 22.0
+    ground_roll_amp_ratio: float = 8.0
+
     seed: int = 42
 
     def __post_init__(self) -> None:
@@ -418,9 +424,39 @@ def generate_synthetic_gather(config: SyntheticConfig | None = None) -> Syntheti
 
     degraded_traces = clean_traces + ambient_noise
 
+    # Optional dispersive lower-frequency Rayleigh surface wave (ground roll)
+    # arriving strictly after the first break with much higher amplitude on far offsets.
+    time_axis = np.arange(n_samples, dtype=np.float64) * dt_s
+    if cfg.add_ground_roll and cfg.ground_roll_amp_ratio > 0.0:
+        for i in range(cfg.n_traces):
+            t_gr = max(
+                float(first_breaks_s[i]) + 0.018,
+                cfg.trigger_delay_s + float(offsets_m[i]) / max(cfg.ground_roll_velocity_m_s, 50.0),
+            )
+            if t_gr >= cfg.record_length_s * 0.92:
+                continue
+            # Dispersive packet widens with offset
+            sigma_gr = 0.025 + 0.0008 * float(offsets_m[i])
+            tau = time_axis - (t_gr + 1.5 * sigma_gr)
+            env = np.exp(-0.5 * (tau / sigma_gr) ** 2)
+            # Strictly zero prior to t_gr so first-break causality is preserved
+            causal_mask = time_axis >= t_gr
+            ramp_mask = (time_axis >= t_gr) & (time_axis < t_gr + 0.010)
+            taper = np.where(causal_mask, 1.0, 0.0)
+            taper = np.where(ramp_mask, (time_axis - t_gr) / 0.010, taper)
+            phase_gr = float(rng.uniform(0.0, 2.0 * np.pi))
+            # Mild frequency chirp simulating normal surface-wave dispersion
+            chirp = np.clip(tau / (2.0 * sigma_gr), -0.5, 0.5)
+            inst_freq = cfg.ground_roll_freq_hz * (1.0 + 0.25 * chirp)
+            gr_wave = env * taper * np.sin(2.0 * np.pi * inst_freq * (time_axis - t_gr) + phase_gr)
+            gr_peak = float(np.max(np.abs(gr_wave)))
+            fb_peak = float(np.max(np.abs(clean_traces[i])))
+            if gr_peak > 0.0 and fb_peak > 0.0:
+                gr_gain = cfg.ground_roll_amp_ratio * float(rng.uniform(0.7, 1.3))
+                degraded_traces[i] += (gr_wave / gr_peak) * (gr_gain * fb_peak)
+
     # Add 50 Hz mains power-line interference (fundamental + weak 3rd harmonic),
     # scaled relative to the median spread signal level so far-offset SNR stays realistic.
-    time_axis = np.arange(n_samples, dtype=np.float64) * dt_s
     if cfg.add_mains_hum and cfg.mains_hum_ratio > 0.0:
         med_peak = float(np.median(np.max(np.abs(clean_traces), axis=1)))
         ref_peak = med_peak if med_peak > 0.0 else 1.0

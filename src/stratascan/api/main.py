@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from starlette.responses import Response
@@ -46,6 +47,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ),
     )
     application.state.settings = cfg
+    application.add_middleware(GZipMiddleware, minimum_size=1024)
 
     # Preload lightweight LightGBM picker artifact if present
     picker: LightGBMFirstBreakPicker | None = None

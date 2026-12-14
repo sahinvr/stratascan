@@ -10,6 +10,7 @@ from typing import cast
 import numpy as np
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import ValidationError
+from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 
 from stratascan import __version__
@@ -23,6 +24,7 @@ from stratascan.api.schemas import (
     PickResponse,
     ReportRequest,
     ReportResponse,
+    SampleDatasetName,
     SpectrumRequest,
     SpectrumResponse,
     SyntheticPresetParams,
@@ -61,6 +63,9 @@ router = APIRouter()
 SAMPLE_SEGY_PATH = (
     Path(__file__).resolve().parents[3] / "data" / "sample" / "sample_refraction_24ch.sgy"
 )
+REAL_FIELD_SEG2_PATH = (
+    Path(__file__).resolve().parents[3] / "data" / "sample" / "refrapy_ex2_shot1.dat"
+)
 
 
 def _finite_or_none(value: float) -> float | None:
@@ -84,14 +89,19 @@ def _to_preprocessing_config(params: FilterParams) -> PreprocessingConfig:
 
 def _load_gather_from_source(
     source: str,
+    sample_name: SampleDatasetName,
     synthetic: SyntheticPresetParams,
     settings: Settings,
 ) -> tuple[SeismicGather, str]:
     if source == "sample":
-        sample_path = SAMPLE_SEGY_PATH
-        if not sample_path.exists():
-            alt = settings.sample_data_dir / "sample_refraction_24ch.sgy"
-            sample_path = alt
+        if sample_name == "real_field_seg2":
+            sample_path = REAL_FIELD_SEG2_PATH
+            if not sample_path.exists():
+                sample_path = settings.sample_data_dir / "refrapy_ex2_shot1.dat"
+        else:
+            sample_path = SAMPLE_SEGY_PATH
+            if not sample_path.exists():
+                sample_path = settings.sample_data_dir / "sample_refraction_24ch.sgy"
         gather = read_seismic_file(sample_path, max_file_size_mb=float(settings.max_upload_mb))
         return gather, sample_path.name
 
@@ -152,7 +162,11 @@ async def _read_uploaded_gather(
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp_path = Path(tmp_dir) / safe_name
         tmp_path.write_bytes(payload)
-        gather = read_seismic_file(tmp_path, max_file_size_mb=float(settings.max_upload_mb))
+        gather = await run_in_threadpool(
+            read_seismic_file,
+            tmp_path,
+            max_file_size_mb=float(settings.max_upload_mb),
+        )
 
     return gather, safe_name
 
@@ -179,7 +193,9 @@ async def _parse_pick_input(
             gather, source_name = await _read_uploaded_gather(uploaded, settings)
             return gather, source_name, opts
 
-        gather, source_name = _load_gather_from_source(opts.source, opts.synthetic, settings)
+        gather, source_name = await run_in_threadpool(
+            _load_gather_from_source, opts.source, opts.sample_name, opts.synthetic, settings
+        )
         return gather, source_name, opts
 
     # Default JSON mode (empty body falls back to PickRequest defaults)
@@ -193,7 +209,9 @@ async def _parse_pick_input(
     else:
         opts = PickRequest()
 
-    gather, source_name = _load_gather_from_source(opts.source, opts.synthetic, settings)
+    gather, source_name = await run_in_threadpool(
+        _load_gather_from_source, opts.source, opts.sample_name, opts.synthetic, settings
+    )
     return gather, source_name, opts
 
 
@@ -219,7 +237,9 @@ async def _parse_spectrum_input(
             gather, source_name = await _read_uploaded_gather(uploaded, settings)
             return gather, source_name, opts
 
-        gather, source_name = _load_gather_from_source(opts.source, opts.synthetic, settings)
+        gather, source_name = await run_in_threadpool(
+            _load_gather_from_source, opts.source, opts.sample_name, opts.synthetic, settings
+        )
         return gather, source_name, opts
 
     body_bytes = await request.body()
@@ -232,7 +252,9 @@ async def _parse_spectrum_input(
     else:
         opts = SpectrumRequest()
 
-    gather, source_name = _load_gather_from_source(opts.source, opts.synthetic, settings)
+    gather, source_name = await run_in_threadpool(
+        _load_gather_from_source, opts.source, opts.sample_name, opts.synthetic, settings
+    )
     return gather, source_name, opts
 
 
@@ -313,7 +335,8 @@ async def pick_first_breaks(request: Request) -> PickResponse:
 
     gather, source_name, opts = await _parse_pick_input(request, settings)
     prep_cfg = _to_preprocessing_config(opts.filters)
-    ens_res = pick_gather_ensemble(
+    ens_res = await run_in_threadpool(
+        pick_gather_ensemble,
         gather,
         config=EnsembleConfig(prep_config=prep_cfg),
         ml_picker=picker,
@@ -387,9 +410,10 @@ async def pick_first_breaks(request: Request) -> PickResponse:
     proc_traces_out: list[list[float]] | None = None
     ml_probs_out: list[list[float]] | None = None
     if opts.include_waveforms:
-        _, prep_zp = preprocess_dual_phase(gather, prep_cfg)
-        raw_traces_out = np.round(gather.traces, 6).tolist()
-        proc_traces_out = np.round(prep_zp.gather.traces, 6).tolist()
+        prep_causal, prep_zp = await run_in_threadpool(preprocess_dual_phase, gather, prep_cfg)
+        prep_active = prep_zp if prep_cfg.zero_phase else prep_causal
+        raw_traces_out = np.round(gather.traces, 5).tolist()
+        proc_traces_out = np.round(prep_active.gather.traces, 5).tolist()
         ml_probs_out = np.round(ens_res.ml_result.probabilities, 4).tolist()
 
     return PickResponse(
@@ -423,17 +447,20 @@ async def compute_spectrum_endpoint(request: Request) -> SpectrumResponse:
         )
 
     prep_cfg = _to_preprocessing_config(opts.filters)
-    _, prep_zp = preprocess_dual_phase(gather, prep_cfg)
+    prep_causal, prep_zp = await run_in_threadpool(preprocess_dual_phase, gather, prep_cfg)
+    prep_active = prep_zp if prep_cfg.zero_phase else prep_causal
 
-    avg_spec = compute_average_fft_spectrum(
+    avg_spec = await run_in_threadpool(
+        compute_average_fft_spectrum,
         gather.traces,
-        prep_zp.gather.traces,
+        prep_active.gather.traces,
         sampling_rate_hz=gather.sampling_rate_hz,
-        valid_mask=prep_zp.qc.valid_mask,
+        valid_mask=prep_active.qc.valid_mask,
         max_freq_hz=opts.max_freq_hz,
     )
-    stft = compute_trace_spectrogram(
-        prep_zp.gather.traces[opts.trace_index],
+    stft = await run_in_threadpool(
+        compute_trace_spectrogram,
+        prep_active.gather.traces[opts.trace_index],
         sampling_rate_hz=gather.sampling_rate_hz,
         trace_index=opts.trace_index,
         max_freq_hz=opts.max_freq_hz,
@@ -473,7 +500,8 @@ async def fit_velocity_model_endpoint(payload: ModelRequest) -> ModelResponse:
         n_layers=payload.n_layers,
         trigger_delay_s=payload.trigger_delay_s,
     )
-    model = fit_refraction_model(
+    model = await run_in_threadpool(
+        fit_refraction_model,
         offsets_m=offsets,
         pick_times_s=picks_s,
         wave_type=payload.wave_type,
