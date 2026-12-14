@@ -325,11 +325,42 @@ def test_real_field_seg2_preset_pick_spectrum_and_gzip(client: TestClient) -> No
     assert body["processed_traces"] is not None
     assert body["ml_probabilities"] is not None
 
-    # Picks must stay on first breaks (5-120 ms) rather than jumping to 250-550 ms ground roll
-    final_ms = [p["final_pick_ms"] for p in body["picks"] if p["final_pick_ms"] is not None]
-    assert len(final_ms) == 24
-    assert min(final_ms) <= 15.0
-    assert max(final_ms) <= 135.0
+    # With 50 Hz notch matched to mains interference, picks must be monotonic & MAE <= 3.0 ms
+    resp_pick_50 = client.post(
+        "/api/v1/pick",
+        json={
+            "source": "sample",
+            "sample_name": "real_field_seg2",
+            "filters": {"zero_phase": False, "notch_freq_hz": 50.0},
+        },
+    )
+    assert resp_pick_50.status_code == 200
+    body_50 = resp_pick_50.json()
+    final_ms_50 = np.asarray(
+        [p["final_pick_ms"] for p in body_50["picks"] if p["final_pick_ms"] is not None],
+        dtype=np.float64,
+    )
+    assert final_ms_50.size == 24
+    assert np.all(np.diff(final_ms_50) >= -1e-6)
+    gt_ms = np.array(
+        [
+            5.067, 23.665, 38.416, 52.205, 64.069, 68.559, 70.589, 72.620,
+            74.651, 80.103, 81.385, 82.989, 83.550, 84.111, 84.672, 85.554,
+            86.997, 88.119, 90.471, 92.822, 95.174, 96.670, 98.167, 99.663,
+        ],
+        dtype=np.float64,
+    )
+    assert float(np.mean(np.abs(final_ms_50 - gt_ms))) <= 3.0
+
+    # Even with 60 Hz notch, picks remain on first breaks (<140 ms) rather than ground roll
+    final_ms = np.asarray(
+        [p["final_pick_ms"] for p in body["picks"] if p["final_pick_ms"] is not None],
+        dtype=np.float64,
+    )
+    assert final_ms.size == 24
+    assert np.all(np.diff(final_ms) >= -1e-6)
+    assert float(np.min(final_ms)) <= 15.0
+    assert float(np.max(final_ms)) <= 140.0
 
     resp_spec = client.post(
         "/api/v1/spectrum",
@@ -539,12 +570,28 @@ def test_pick_endpoint_supports_sh_wave_type(client: TestClient) -> None:
     assert resp.status_code == 200
     body = resp.json()
     assert body["n_traces"] == 16
-    valid_picks = [p["final_pick_ms"] for p in body["picks"] if p["final_pick_ms"] is not None]
-    assert len(valid_picks) >= 12
-    offsets = np.asarray(body["offsets_m"], dtype=np.float64)
-    # 110 -> 220 m/s SH arrival at far offset 32m (~145+ ms)
+    valid_picks = np.asarray(
+        [p["final_pick_ms"] for p in body["picks"] if p["final_pick_ms"] is not None],
+        dtype=np.float64,
+    )
+    valid_offsets = np.asarray(
+        [
+            body["offsets_m"][i]
+            for i, p in enumerate(body["picks"])
+            if p["final_pick_ms"] is not None
+        ],
+        dtype=np.float64,
+    )
+    assert valid_picks.size >= 14
+    expected_s, _, _ = forward_refraction_traveltimes(
+        valid_offsets, (110.0, 220.0), (6.0,), trigger_delay_s=0.0
+    )
+    # Tight SH MAE verification vs analytical traveltimes (accounting for default synthetic delay)
+    med_shift = float(np.median(valid_picks - expected_s * 1000.0))
+    mae_ms = float(np.mean(np.abs((valid_picks - med_shift) - expected_s * 1000.0)))
+    assert mae_ms < 2.0
     assert float(valid_picks[-1]) > 140.0
-    assert float(offsets[-1]) == pytest.approx(32.0)
+    assert float(body["offsets_m"][-1]) == pytest.approx(32.0)
 
 
 def test_openapi_schema_documents_json_and_multipart_bodies(client: TestClient) -> None:

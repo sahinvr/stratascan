@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 from typing import Any, Literal, cast
 
 import numpy as np
@@ -183,7 +184,7 @@ def _adapt_pick_response_for_viz(
             ml_t[idx] = float(p["ml_ms"]) / 1000.0
         if p.get("final_pick_ms") is not None:
             fin_t[idx] = float(p["final_pick_ms"]) / 1000.0
-            fin_s[idx] = int(round(fin_t[idx] * fs))
+            fin_s[idx] = int(round((fin_t[idx] - gather.start_time_s) * fs))
             valid_mask[idx] = True
         confs[idx] = float(p.get("confidence_score", 0.0))
         if p.get("local_snr_db") is not None:
@@ -207,7 +208,11 @@ def _adapt_pick_response_for_viz(
 
     def _make_pr(method: str, arr: NDArray[np.float64]) -> PickResult:
         m = np.isfinite(arr)
-        samples = np.where(m, np.rint(np.nan_to_num(arr, nan=0.0) * fs).astype(np.int64), -1)
+        samples = np.where(
+            m,
+            np.rint((np.nan_to_num(arr, nan=0.0) - gather.start_time_s) * fs).astype(np.int64),
+            -1,
+        )
         return PickResult(
             method=method,
             pick_times_s=arr,
@@ -379,6 +384,7 @@ def _handle_plotly_selection(
     nearest_idx = int(np.argmin(np.abs(np.asarray(coords) - target_x)))
     if st.session_state["selected_trace"] != nearest_idx:
         st.session_state["selected_trace"] = nearest_idx
+        st.rerun()
 
 
 def main() -> None:
@@ -669,9 +675,13 @@ def main() -> None:
     n_samples = int(active_pick["n_samples"])
     fs = float(active_pick["sampling_rate_hz"])
     start_time_s = float(active_pick.get("start_time_s", 0.0))
-    start_time_ms = float(round(start_time_s * 1000.0, 1))
+    exact_start_ms = start_time_s * 1000.0
     max_record_ms = ((n_samples - 1) / fs) * 1000.0
-    end_time_ms = float(round(start_time_ms + max_record_ms, 1))
+    exact_end_ms = exact_start_ms + max_record_ms
+    start_time_ms = float(round(exact_start_ms, 1))
+    end_time_ms = float(round(exact_end_ms, 1))
+    hil_min_ms = math.ceil(exact_start_ms * 100.0) / 100.0
+    hil_max_ms = max(hil_min_ms, math.floor(exact_end_ms * 100.0) / 100.0)
 
     with st.sidebar:
         default_t_max = (
@@ -786,6 +796,7 @@ def main() -> None:
             return None, None, str(exc)
 
         rep_resp: dict[str, Any] | None = None
+        rep_err: str | None = None
         if m_resp.get("vs30") is not None:
             vs_layers_payload = [
                 {
@@ -805,9 +816,10 @@ def main() -> None:
                         "special_conditions": special_conds,
                     }
                 )
-            except (APIConnectionError, APIRequestError):
+            except (APIConnectionError, APIRequestError) as exc:
                 rep_resp = None
-        res_tuple = (m_resp, rep_resp, None)
+                rep_err = f"TBDY 2018 report error: {exc}"
+        res_tuple = (m_resp, rep_resp, rep_err)
         model_report_cache.set(mr_key, res_tuple)
         return res_tuple
 
@@ -1051,19 +1063,21 @@ def main() -> None:
         default_pick_ms = (
             float(cur_item["final_pick_ms"])
             if cur_item["final_pick_ms"] is not None
-            else min(start_time_ms + 30.0, end_time_ms)
+            else min(exact_start_ms + 30.0, hil_max_ms)
         )
+        rounded_default_ms = float(np.clip(round(default_pick_ms, 2), hil_min_ms, hil_max_ms))
         new_pick_ms = ed1.number_input(
             t("manual_pick_ms", lang),
-            min_value=start_time_ms,
-            max_value=end_time_ms,
-            value=float(np.clip(round(default_pick_ms, 2), start_time_ms, end_time_ms)),
+            min_value=hil_min_ms,
+            max_value=hil_max_ms,
+            value=rounded_default_ms,
             step=0.5,
             key=f"hil_num_{source_signature}_{sel_idx}",
         )
+        was_muted = sel_idx in muted
         mute_checked = ed2.checkbox(
             t("mute_trace", lang),
-            value=(sel_idx in muted),
+            value=was_muted,
             key=f"hil_mute_{source_signature}_{sel_idx}",
         )
         if ed3.button(t("apply_recompute", lang), type="primary", use_container_width=True):
@@ -1072,9 +1086,13 @@ def main() -> None:
             if mute_checked:
                 updated_muted.add(sel_idx)
                 updated_overrides.pop(sel_idx, None)
+            elif was_muted and abs(float(new_pick_ms) - rounded_default_ms) <= 1e-3:
+                # Restoring a muted trace without an explicit time edit returns it to auto picking
+                updated_muted.discard(sel_idx)
+                updated_overrides.pop(sel_idx, None)
             else:
                 updated_muted.discard(sel_idx)
-                updated_overrides[sel_idx] = float(new_pick_ms)
+                updated_overrides[sel_idx] = float(np.clip(new_pick_ms, hil_min_ms, hil_max_ms))
             st.session_state["manual_overrides_ms"] = updated_overrides
             st.session_state["muted_traces"] = sorted(updated_muted)
             st.rerun()
@@ -1110,6 +1128,7 @@ def main() -> None:
         xai_summary = build_xai_picking_summary(
             active_pick,
             notch_enabled=notch_freq_val is not None,
+            notch_freq_hz=notch_freq_val,
             lang=lang,
         )
         st.markdown(
@@ -1135,6 +1154,7 @@ def main() -> None:
                 gather_proc.traces[sel_idx_t2],
                 sampling_rate_hz=fs,
                 trace_index=sel_idx_t2,
+                start_time_s=start_time_s,
                 trace_raw=gather_raw.traces[sel_idx_t2],
                 ml_probabilities=ens_proc.ml_result.probabilities[sel_idx_t2],
                 sta_lta_pick_ms=t2_item.get("sta_lta_ms"),
@@ -1233,6 +1253,7 @@ def main() -> None:
                         description=desc,
                         compliance_status=str(rep_obj["code_compliance_status"]),
                         requires_site_study=bool(cls_obj["requires_site_specific_study"]),
+                        lang=lang,
                     ),
                     unsafe_allow_html=True,
                 )
@@ -1244,7 +1265,6 @@ def main() -> None:
 
                 with st.expander(t("special_conditions_title", lang), expanded=False):
                     sc1, sc2 = st.columns(2)
-                    sc1.text_input(t("site_id_label", lang), value=site_id_val, key="site_id_input")
                     sc1.checkbox(t("cond_liquefaction", lang), key="cond_liq")
                     sc1.checkbox(t("cond_collapsible", lang), key="cond_col")
                     sc1.number_input(
@@ -1302,6 +1322,7 @@ def main() -> None:
                     wave_type,
                     lang,
                     n_layers_choice,
+                    trigger_delay_val,
                     allow_emp_vs,
                     emp_ratio,
                     special_conds,
@@ -1313,12 +1334,18 @@ def main() -> None:
 
         png_bytes = png_cache.get(png_cache_key)
         pdf_bytes = pdf_cache.get(pdf_cache_key)
+        pdf_err_msg: str | None = None
 
-        if st.button(
+        site_c1, site_c2 = st.columns([0.42, 0.58])
+        site_id_val = site_c1.text_input(
+            t("site_id_label", lang), value=site_id_val, key="site_id_input"
+        )
+        trigger_export = site_c2.button(
             t("generate_exports", lang),
             type="primary",
             key="btn_generate_exports",
-        ):
+        )
+        if trigger_export:
             if png_bytes is None:
                 png_bytes = export_gather_png(
                     gather_proc,
@@ -1333,6 +1360,7 @@ def main() -> None:
                     build_xai_picking_summary(
                         active_pick,
                         notch_enabled=notch_freq_val is not None,
+                        notch_freq_hz=notch_freq_val,
                         lang=lang,
                     )
                 ]
@@ -1362,8 +1390,12 @@ def main() -> None:
                     }
                     pdf_bytes = client.report_pdf(pdf_payload)
                     pdf_cache.set(pdf_cache_key, pdf_bytes)
-                except (APIConnectionError, APIRequestError):
+                except (APIConnectionError, APIRequestError) as exc:
                     pdf_bytes = None
+                    pdf_err_msg = f"PDF export API error: {exc}"
+
+        if pdf_err_msg is not None:
+            st.error(pdf_err_msg)
 
         if png_bytes is None:
             st.info(t("exports_lazy_hint", lang))

@@ -19,6 +19,7 @@ from stratascan.ui.components import (
     build_xai_tbdy_summary,
     compute_boundary_proximity,
     compute_hil_delta,
+    format_compliance_status,
     picks_to_csv,
 )
 from stratascan.ui.i18n import TRANSLATIONS, t
@@ -273,3 +274,94 @@ def test_bounded_lru_cache_eviction_and_recency() -> None:
     assert "b" not in cache
     assert "c" in cache
     assert cache.get("c") == 3
+
+
+def test_v02_ui_localization_and_app_helpers() -> None:
+    """Verify localized compliance labels, 60 Hz XAI text, shallow warnings, and start_time_s."""
+    assert "Ön Değerlendirme" in format_compliance_status(
+        "preliminary_shallow_extrapolation_not_code_compliant", lang="tr"
+    )
+    assert "Not Code-Compliant" in format_compliance_status(
+        "preliminary_shallow_extrapolation_not_code_compliant", lang="en"
+    )
+    tbdy_badge = build_tbdy_badge_html(
+        "ZF",
+        200.0,
+        description="Liquefiable soil",
+        compliance_status="requires_site_specific_study_zf",
+        requires_site_study=True,
+        lang="tr",
+    )
+    assert "SAHAYA ÖZEL ANALİZ ZORUNLU" in tbdy_badge
+
+    pick_resp_60 = {
+        "n_traces": 2,
+        "dead_trace_indices": [],
+        "corrupted_trace_indices": [],
+        "muted_trace_indices": [],
+        "picks": [
+            {"trace_index": 0, "confidence_level": "high", "final_pick_ms": 10.0},
+            {"trace_index": 1, "confidence_level": "high", "final_pick_ms": 20.0},
+        ],
+    }
+    en_60 = build_xai_picking_summary(
+        pick_resp_60, notch_enabled=True, notch_freq_hz=60.0, lang="en"
+    )
+    assert "60 Hz" in en_60 and "50 Hz" not in en_60
+
+    shallow_rep = {
+        "vs30_m_s": 342.0,
+        "resolved_depth_m": 15.0,
+        "extrapolated_to_30m": True,
+        "is_measured_vs": True,
+        "is_empirical_vs_estimate": False,
+        "code_compliance_status": "preliminary_shallow_extrapolation_not_code_compliant",
+        "classification": {"soil_class": "ZD", "zf_triggers": []},
+    }
+    shallow_en = build_xai_tbdy_summary(shallow_rep, lang="en")
+    shallow_tr = build_xai_tbdy_summary(shallow_rep, lang="tr")
+    assert "not code-compliant" in shallow_en.lower()
+    assert "ön değerlendirmedir" in shallow_tr.lower()
+
+    # Verify UI adapter preserves start_time_s sample indexing cleanly
+    from stratascan.ui.app import _adapt_pick_response_for_viz, _preset_payload
+
+    sh_payload, sh_wave, sh_sig = _preset_payload("sh")
+    assert sh_wave == "SH" and sh_sig == "preset:sh"
+    assert sh_payload["source"] == "synthetic"
+    mock_pick_resp = {
+        "n_traces": 2,
+        "n_samples": 100,
+        "sampling_rate_hz": 1000.0,
+        "start_time_s": 0.050,
+        "offsets_m": [2.0, 4.0],
+        "dead_trace_indices": [],
+        "corrupted_trace_indices": [],
+        "muted_trace_indices": [],
+        "raw_traces": [[0.1] * 100, [0.2] * 100],
+        "processed_traces": [[0.1] * 100, [0.2] * 100],
+        "ml_probabilities": [[0.0] * 100, [0.0] * 100],
+        "picks": [
+            {
+                "trace_index": 0,
+                "sta_lta_ms": 60.0,
+                "aic_ms": 60.0,
+                "ml_ms": 60.0,
+                "final_pick_ms": 60.0,
+                "confidence_score": 0.9,
+                "confidence_level": "high",
+            },
+            {
+                "trace_index": 1,
+                "sta_lta_ms": 70.0,
+                "aic_ms": 70.0,
+                "ml_ms": 70.0,
+                "final_pick_ms": 70.0,
+                "confidence_score": 0.9,
+                "confidence_level": "high",
+            },
+        ],
+    }
+    g_out, ens_out = _adapt_pick_response_for_viz(mock_pick_resp, use_raw=False)
+    assert g_out.start_time_s == pytest.approx(0.050)
+    assert list(ens_out.pick_samples) == [10, 20]

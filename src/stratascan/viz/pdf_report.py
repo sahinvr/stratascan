@@ -170,6 +170,13 @@ def _labels(lang: ReportLanguage) -> dict[str, str]:
             "page2_title": "SİSMİK VE YERALTI GÖRSEL TANILAMA (300 DPI)",
             "fig_seis": "Şekil 1: İşlenmiş Sismogram ve Güven Kodlu İlk Varış Pikleri",
             "fig_vel": "Şekil 2: Zaman-Uzaklık (t-x) Ters Çözümü ve 2B Hız-Derinlik Kesiti",
+            "shallow_extrap_warn": (
+                "UYARI: Sığ profil (>5 m veya <=760 m/s yarı-uzay uzatması). Bu sonuç yalnızca "
+                "ön değerlendirmedir; resmi TBDY 2018 uyumu için >=25 m MASW/sondaj ölçümü gerekir."
+            ),
+            "resolved_lbl": "Çözümlenen",
+            "extrap_lbl": "30 m Uzatma",
+            "status_lbl": "Durum",
             "extrap_yes": "Evet (+{m:.1f} m alt katman uzatma)",
             "extrap_no": "Hayır (tam 30 m çözümlendi)",
         }
@@ -216,9 +223,48 @@ def _labels(lang: ReportLanguage) -> dict[str, str]:
         "page2_title": "SEISMIC & SUBSURFACE VISUAL DIAGNOSTICS (300 DPI)",
         "fig_seis": "Figure 1: Processed Seismogram with Confidence-Coded First-Break Picks",
         "fig_vel": "Figure 2: Traveltime (t-x) Inversion & 2D Subsurface Velocity-Depth Profile",
+        "shallow_extrap_warn": (
+            "WARNING: Shallow profile (>5 m or <=760 m/s half-space extrapolation). Preliminary "
+            "screening only — NOT compliant for official TBDY 2018 structural design."
+        ),
+        "resolved_lbl": "Resolved",
+        "extrap_lbl": "30 m Extrap",
+        "status_lbl": "Status",
         "extrap_yes": "Yes (+{m:.1f} m constant bottom layer)",
         "extrap_no": "No (full 30 m resolved)",
     }
+
+
+_PDF_COMPLIANCE_LABELS: dict[tuple[str, str], str] = {
+    ("measured_vs_full_30m_compliant", "en"): "Code-Compliant (Measured Vs, Full 30 m)",
+    ("measured_vs_full_30m_compliant", "tr"): "Yönetmeliğe Uygun (Ölçülmüş Vs, Tam 30 m)",
+    ("measured_vs_with_minor_bedrock_extrapolation", "en"): (
+        "Measured Vs (Minor <=5 m Bedrock Extrap > 760 m/s)"
+    ),
+    ("measured_vs_with_minor_bedrock_extrapolation", "tr"): (
+        "Ölçülmüş Vs (<=5 m Ana Kaya > 760 m/s Uzatma)"
+    ),
+    ("preliminary_shallow_extrapolation_not_code_compliant", "en"): (
+        "Preliminary Only — Shallow Extrap (Not Code-Compliant)"
+    ),
+    ("preliminary_shallow_extrapolation_not_code_compliant", "tr"): (
+        "Yalnızca Ön Değerlendirme — Sığ Uzatma (Yönetmeliğe Uygun Değil)"
+    ),
+    ("preliminary_empirical_estimate_not_code_compliant", "en"): (
+        "Preliminary Only — Empirical Vp->Vs (Not Code-Compliant)"
+    ),
+    ("preliminary_empirical_estimate_not_code_compliant", "tr"): (
+        "Yalnızca Ön Değerlendirme — Ampirik Vp->Vs (Yönetmeliğe Uygun Değil)"
+    ),
+    ("requires_site_specific_study_zf", "en"): "Mandatory Site-Specific Study (ZF)",
+    ("requires_site_specific_study_zf", "tr"): "Sahaya Özel Analiz Zorunlu (ZF)",
+    ("requires_site_specific_study_zf_and_empirical_not_code_compliant", "en"): (
+        "Mandatory Study (ZF) + Empirical Non-Compliant"
+    ),
+    ("requires_site_specific_study_zf_and_empirical_not_code_compliant", "tr"): (
+        "Sahaya Özel Analiz Zorunlu (ZF) + Ampirik Ön Tahmin"
+    ),
+}
 
 
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
@@ -283,8 +329,15 @@ def build_engineering_pdf_report(data: PDFReportInput) -> bytes:
     pdf.add_page()
 
     # --- Top Technical Header Banner ---
+    pdf.set_font("DejaVu", "", 8.0)
+    meta_line = _safe_text(
+        f"{lbl['site']}: {data.site_id}  |  {lbl['dataset']}: {data.source_name}  |  "
+        f"{lbl['wave']}: {data.wave_type}  |  {lbl['date']}: {data.generated_at_utc}"
+    )
+    n_meta_lines = _count_wrapped_lines(pdf, 180.0, 4.4, meta_line)
+    banner_h = max(18.0, 9.5 + n_meta_lines * 4.4)
     pdf.set_fill_color(15, 23, 42)
-    pdf.rect(12.0, 12.0, 186.0, 18.0, style="F")
+    pdf.rect(12.0, 12.0, 186.0, banner_h, style="F")
     pdf.set_xy(15.0, 14.5)
     pdf.set_font("DejaVu", "B", 11.5)
     pdf.set_text_color(248, 250, 252)
@@ -293,12 +346,8 @@ def build_engineering_pdf_report(data: PDFReportInput) -> bytes:
     pdf.set_x(15.0)
     pdf.set_font("DejaVu", "", 8.0)
     pdf.set_text_color(203, 213, 225)
-    meta_line = (
-        f"{lbl['site']}: {data.site_id}  |  {lbl['dataset']}: {data.source_name}  |  "
-        f"{lbl['wave']}: {data.wave_type}  |  {lbl['date']}: {data.generated_at_utc}"
-    )
-    pdf.cell(180.0, 5.0, _safe_text(meta_line), new_x="LMARGIN", new_y="NEXT")
-    pdf.set_y(33.5)
+    pdf.multi_cell(180.0, 4.4, meta_line, align="L")
+    pdf.set_y(12.0 + banner_h + 3.5)
 
     # --- TBDY 2018 Classification Box OR P-Wave Geophysical Integrity Guard ---
     if data.tbdy_report is not None:
@@ -316,9 +365,13 @@ def build_engineering_pdf_report(data: PDFReportInput) -> bytes:
             if rep.extrapolated_to_30m
             else lbl["extrap_no"]
         )
+        readable_status = _PDF_COMPLIANCE_LABELS.get(
+            (rep.code_compliance_status, data.lang), rep.code_compliance_status
+        )
         status_text = _safe_text(
-            f"Resolved: {rep.resolved_depth_m:.1f} m | 30 m Extrap: {extrap_str} | "
-            f"Status: {rep.code_compliance_status}"
+            f"{lbl['resolved_lbl']}: {rep.resolved_depth_m:.1f} m | "
+            f"{lbl['extrap_lbl']}: {extrap_str} | "
+            f"{lbl['status_lbl']}: {readable_status}"
         )
 
         # Dynamically size box height so long Turkish ZF/compliance lines never overflow
@@ -363,13 +416,20 @@ def build_engineering_pdf_report(data: PDFReportInput) -> bytes:
         pdf.set_y(max(box_y + box_h + 2.0, pdf.get_y() + 2.0))
         pdf.set_line_width(0.2)
 
-        # Prominent warning banners for empirical/non-measured estimates or ZF triggers
+        # Prominent warning banners for empirical, non-measured, shallow extrap, or ZF triggers
         if rep.is_empirical_vs_estimate or not rep.is_measured_vs:
             pdf.set_fill_color(254, 243, 199)
             pdf.set_draw_color(217, 119, 6)
             pdf.set_text_color(146, 64, 14)
             pdf.set_font("DejaVu", "B", 7.8)
             pdf.multi_cell(186.0, 4.3, lbl["empirical_warn"], border=1, fill=True)
+            pdf.ln(1.5)
+        elif rep.code_compliance_status == "preliminary_shallow_extrapolation_not_code_compliant":
+            pdf.set_fill_color(254, 243, 199)
+            pdf.set_draw_color(217, 119, 6)
+            pdf.set_text_color(146, 64, 14)
+            pdf.set_font("DejaVu", "B", 7.8)
+            pdf.multi_cell(186.0, 4.3, lbl["shallow_extrap_warn"], border=1, fill=True)
             pdf.ln(1.5)
         if cls.requires_site_specific_study:
             pdf.set_fill_color(254, 226, 226)
@@ -535,7 +595,7 @@ def build_engineering_pdf_report(data: PDFReportInput) -> bytes:
                 data.velocity_png, max_w_mm=186.0, max_h_mm=115.0
             )
             remaining_h = pdf.h - pdf.b_margin - pdf.get_y()
-            if remaining_h < render_h + 12.0:
+            if remaining_h < render_h + 15.0:
                 pdf.add_page()
                 pdf.set_y(16.0)
             pdf.set_font("DejaVu", "B", 8.5)

@@ -406,6 +406,7 @@ def plot_single_trace_xai(
     sampling_rate_hz: float,
     *,
     trace_index: int = 0,
+    start_time_s: float = 0.0,
     trace_raw: NDArray[np.float64] | None = None,
     ml_probabilities: NDArray[np.float64] | None = None,
     sta_lta_pick_ms: float | None = None,
@@ -422,7 +423,8 @@ def plot_single_trace_xai(
     4. Classic STA/LTA ratio & normalized Maeda AIC curve
     """
     x = np.asarray(trace_processed, dtype=np.float64)
-    time_ms = (np.arange(x.size, dtype=np.float64) / sampling_rate_hz) * 1000.0
+    t0_ms = float(start_time_s) * 1000.0
+    time_ms = t0_ms + (np.arange(x.size, dtype=np.float64) / sampling_rate_hz) * 1000.0
 
     spec = compute_trace_spectrogram(x, sampling_rate_hz=sampling_rate_hz, trace_index=trace_index)
     stalta = compute_sta_lta_curve(x, sampling_rate_hz=sampling_rate_hz)
@@ -483,7 +485,7 @@ def plot_single_trace_xai(
 
     fig.add_trace(
         go.Heatmap(
-            x=spec.times_s * 1000.0,
+            x=t0_ms + spec.times_s * 1000.0,
             y=spec.frequencies_hz,
             z=spec.power_db,
             colorscale="Viridis",

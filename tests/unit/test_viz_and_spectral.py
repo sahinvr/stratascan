@@ -360,8 +360,9 @@ def test_reverse_shot_pcolormesh_and_tanh_soft_clipping() -> None:
 
 
 def test_dynamic_pdf_zf_warnings_and_tall_png_pagination() -> None:
-    """Dynamic PDF must handle long Turkish ZF cards, >8 warnings, and tall PNG aspect ratios."""
+    """Dynamic PDF handles long ZF/meta headers, all warnings, and Figure 2 page overflow."""
     import io
+    import re
 
     from PIL import Image
 
@@ -382,10 +383,10 @@ def test_dynamic_pdf_zf_warnings_and_tall_png_pagination() -> None:
     rep = build_tbdy2018_report(
         vs30_res,
         special_conditions=SiteSpecialConditions(liquefaction_potential=True),
-        site_id="İSTANBUL-ZF-UZUN",
+        site_id="İSTANBUL-KADIKÖY-BH04-LONG-ZF-ID",
     )
 
-    # Tall portrait PNG (1000x1600) so Figure 1 + Figure 2 cannot fit on a single Page 2
+    # Tall portrait PNG (1000x1600) so Figure 1 + Figure 2 genuinely overflow onto Page 3
     buf = io.BytesIO()
     Image.new("RGB", (1000, 1600), color=(220, 230, 240)).save(buf, format="PNG")
     tall_png = buf.getvalue()
@@ -396,8 +397,8 @@ def test_dynamic_pdf_zf_warnings_and_tall_png_pagination() -> None:
     many_warnings = tuple(f"Ek mühendislik uyarısı numarası #{k}" for k in range(1, 13))
     pdf_bytes = build_engineering_pdf_report(
         PDFReportInput(
-            site_id="İSTANBUL-ZF-UZUN",
-            source_name="uzun_saha_denemesi.dat",
+            site_id="İSTANBUL-KADIKÖY-BH04-LONG-ZF-ID",
+            source_name="2026_04_12_kadikoy_line04_shot12_reverse_very_long_filename.segy",
             wave_type="P",
             lang="tr",
             n_traces=24,
@@ -413,5 +414,34 @@ def test_dynamic_pdf_zf_warnings_and_tall_png_pagination() -> None:
         )
     )
     assert pdf_bytes[:5] == b"%PDF-"
-    assert b"/Type /Page" in pdf_bytes
-    assert len(pdf_bytes) > 15_000
+    page_count = len(re.findall(rb"/Type\s*/Page\b", pdf_bytes))
+    assert page_count >= 3, f"Expected >= 3 pages on tall Figure 2 overflow, got {page_count}"
+
+    # Shallow SH profile (>5 m extrap into <=760 m/s) also renders valid Turkish PDF cleanly
+    vs30_shallow = compute_vs30(
+        [VsLayer(thickness_m=15.0, vs_m_s=210.0), VsLayer(thickness_m=None, vs_m_s=450.0)],
+        is_measured_vs=True,
+        is_empirical_estimate=False,
+    )
+    rep_shallow = build_tbdy2018_report(vs30_shallow, site_id="SHALLOW-SH-01")
+    pdf_shallow = build_engineering_pdf_report(
+        PDFReportInput(
+            site_id="SHALLOW-SH-01",
+            source_name="sh_test.sg2",
+            wave_type="SH",
+            lang="tr",
+            n_traces=24,
+            n_picked=24,
+            tbdy_report=rep_shallow,
+        )
+    )
+    assert pdf_shallow[:5] == b"%PDF-"
+
+    # plot_single_trace_xai respects start_time_s offset so positive DELAY aligns waveform & picks
+    x = np.sin(np.linspace(0.0, 12.0, 200))
+    fig_xai = plot_single_trace_xai(
+        x, sampling_rate_hz=1000.0, trace_index=0, start_time_s=0.050, final_pick_ms=70.0
+    )
+    wave_x = np.asarray(fig_xai.data[0].x, dtype=np.float64)
+    assert float(wave_x[0]) == pytest.approx(50.0)
+    assert float(wave_x[-1]) == pytest.approx(249.0)

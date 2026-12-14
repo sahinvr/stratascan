@@ -307,6 +307,47 @@ def build_tbdy_gauge_html(
     )
 
 
+_COMPLIANCE_LABELS: dict[tuple[str, str], str] = {
+    ("measured_vs_full_30m_compliant", "en"): "Code-Compliant (Measured Vs, Full 30 m)",
+    ("measured_vs_full_30m_compliant", "tr"): "Yönetmeliğe Uygun (Ölçülmüş Vs, Tam 30 m)",
+    ("measured_vs_with_minor_bedrock_extrapolation", "en"): (
+        "Measured Vs (Minor <=5 m Bedrock Extrapolation > 760 m/s)"
+    ),
+    ("measured_vs_with_minor_bedrock_extrapolation", "tr"): (
+        "Ölçülmüş Vs (Ana Kaya > 760 m/s Üzerinde <=5 m Sınırlı Uzatma)"
+    ),
+    ("preliminary_shallow_extrapolation_not_code_compliant", "en"): (
+        "Preliminary Only — Shallow Profile (>5 m or <=760 m/s Extrapolation, Not Code-Compliant)"
+    ),
+    ("preliminary_shallow_extrapolation_not_code_compliant", "tr"): (
+        "Yalnızca Ön Değerlendirme — Sığ Profil (>5 m veya <=760 m/s, Yönetmeliğe Uygun Değil)"
+    ),
+    ("preliminary_empirical_estimate_not_code_compliant", "en"): (
+        "Preliminary Only — Empirical Vp->Vs Estimate (Not Code-Compliant)"
+    ),
+    ("preliminary_empirical_estimate_not_code_compliant", "tr"): (
+        "Yalnızca Ön Değerlendirme — Ampirik Vp->Vs Tahmini (Yönetmeliğe Uygun Değil)"
+    ),
+    ("requires_site_specific_study_zf", "en"): (
+        "Mandatory Site-Specific Study Required (ZF Triggers Present)"
+    ),
+    ("requires_site_specific_study_zf", "tr"): (
+        "Sahaya Özel Zemin Davranış Analizi Zorunlu (ZF Tetikleyicileri)"
+    ),
+    ("requires_site_specific_study_zf_and_empirical_not_code_compliant", "en"): (
+        "Mandatory Site-Specific Study (ZF) & Empirical Non-Code-Compliant Estimate"
+    ),
+    ("requires_site_specific_study_zf_and_empirical_not_code_compliant", "tr"): (
+        "Sahaya Özel Araştırma Zorunlu (ZF) & Yönetmeliğe Uygun Olmayan Ampirik Tahmin"
+    ),
+}
+
+
+def format_compliance_status(status: str, lang: Language = "en") -> str:
+    """Translate internal `code_compliance_status` codes into clear EN/TR labels."""
+    return _COMPLIANCE_LABELS.get((status, lang), status)
+
+
 def build_tbdy_badge_html(
     soil_class: str,
     vs30_m_s: float,
@@ -314,12 +355,18 @@ def build_tbdy_badge_html(
     description: str,
     compliance_status: str,
     requires_site_study: bool,
+    lang: Language = "en",
 ) -> str:
     """Render a color-coded TBDY 2018 soil class badge card."""
     fg, bg = TBDY_BADGE_COLORS.get(soil_class, ("#334155", "#f1f5f9"))
-    study_tag = (
-        " · SITE-SPECIFIC STUDY REQUIRED" if requires_site_study else ""
-    )
+    study_tag = ""
+    if requires_site_study:
+        study_tag = (
+            " · SAHAYA ÖZEL ANALİZ ZORUNLU"
+            if lang == "tr"
+            else " · SITE-SPECIFIC STUDY REQUIRED"
+        )
+    readable_status = format_compliance_status(compliance_status, lang=lang)
     return (
         f"<div style='background:{bg};border-left:5px solid {fg};border-radius:8px;"
         "padding:12px 14px;margin-bottom:10px;'>"
@@ -334,7 +381,7 @@ def build_tbdy_badge_html(
         f"{html.escape(description)}</div>"
         f"<div style='font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;"
         f"color:{fg};margin-top:6px;font-weight:600;'>"
-        f"{html.escape(compliance_status + study_tag)}</div>"
+        f"{html.escape(readable_status + study_tag)}</div>"
         "</div>"
     )
 
@@ -342,7 +389,8 @@ def build_tbdy_badge_html(
 def build_xai_picking_summary(
     pick_response: dict[str, Any],
     *,
-    notch_enabled: bool,
+    notch_enabled: bool = True,
+    notch_freq_hz: float | None = 50.0,
     lang: Language = "en",
 ) -> str:
     """Generate a deterministic 2-3 sentence engineering rationale for picking QC & decisions."""
@@ -363,6 +411,8 @@ def build_xai_picking_summary(
     )
     picked_cnt = sum(1 for p in picks if p.get("final_pick_ms") is not None)
     total = int(pick_response.get("n_traces", len(picks)))
+    notch_active = notch_enabled and notch_freq_hz is not None
+    freq_label = f"{int(round(notch_freq_hz))} Hz" if notch_freq_hz is not None else "50/60 Hz"
 
     parts: list[str] = []
     if lang == "tr":
@@ -385,9 +435,9 @@ def build_xai_picking_summary(
         if overrides:
             parts.append(f"Kanal {overrides} kullanıcı (HIL) düzeltmesiyle güncellendi.")
         parts.append(
-            "50 Hz Butler–Russell harmonik notch filtresi aktif."
-            if notch_enabled
-            else "50 Hz şebeke notch filtresi kapalı."
+            f"{freq_label} Butler–Russell harmonik notch filtresi aktif."
+            if notch_active
+            else "Şebeke notch filtresi kapalı."
         )
     else:
         parts.append(
@@ -409,9 +459,9 @@ def build_xai_picking_summary(
         if overrides:
             parts.append(f"Channels {overrides} reflect active Human-in-the-Loop overrides.")
         parts.append(
-            "50 Hz Butler-Russell harmonic notch filtering is active."
-            if notch_enabled
-            else "50 Hz mains notch filtering is disabled."
+            f"{freq_label} Butler-Russell harmonic notch filtering is active."
+            if notch_active
+            else "Mains notch filtering is disabled."
         )
 
     return " ".join(parts)
@@ -428,7 +478,10 @@ def build_xai_tbdy_summary(
     vs30 = float(report_dict["vs30_m_s"])
     resolved_depth = float(report_dict["resolved_depth_m"])
     extrap = bool(report_dict["extrapolated_to_30m"])
-    is_emp = bool(report_dict["is_empirical_vs_estimate"])
+    is_emp = bool(report_dict.get("is_empirical_vs_estimate", False))
+    is_meas = bool(report_dict.get("is_measured_vs", not is_emp))
+    compliance = str(report_dict.get("code_compliance_status", ""))
+    is_shallow_noncomp = compliance == "preliminary_shallow_extrapolation_not_code_compliant"
     zf_triggers = cls.get("zf_triggers", [])
     prox = compute_boundary_proximity(vs30)
 
@@ -454,10 +507,16 @@ def build_xai_tbdy_summary(
                 f"TBDY 2018 Tablo 16.1 gereği {soil_class} sınıfı belirlendi "
                 f"({prox.adjacent_class} sınırına {prox.distance_m_s:.1f} m/s mesafe)."
             )
-        if is_emp:
+        if is_emp or not is_meas:
             parts.append(
                 "Uyarı: Vs değerleri P-dalgasından ampirik kestirimdir; resmi yönetmelik "
                 "onayı için doğrudan SH veya MASW ölçümü gerekir."
+            )
+        elif is_shallow_noncomp:
+            parts.append(
+                "Uyarı: Çözümlenen derinlik veya >5 m uzatma / <=760 m/s alt tabaka nedeniyle "
+                "sonuç yalnızca ön değerlendirmedir; resmi TBDY 2018 uyumu için 25–30 m "
+                "derinliğe ulaşan MASW veya sondaj ölçümü gerekir."
             )
     else:
         depth_note = (
@@ -480,10 +539,15 @@ def build_xai_tbdy_summary(
                 f"Deterministic TBDY 2018 Table 16.1 class is {soil_class} "
                 f"({prox.distance_m_s:.1f} m/s from {prox.adjacent_class} threshold)."
             )
-        if is_emp:
+        if is_emp or not is_meas:
             parts.append(
                 "Warning: Vs values are empirical Vp-derived estimates and not code-compliant "
                 "without direct SH or MASW confirmation."
+            )
+        elif is_shallow_noncomp:
+            parts.append(
+                "Warning: >5 m shallow extrapolation or <=760 m/s half-space; preliminary "
+                "estimate only and NOT code-compliant without deeper >=25 m MASW/borehole Vs."
             )
 
     return " ".join(parts)
