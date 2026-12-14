@@ -8,8 +8,9 @@ import json
 import re
 import struct
 import tempfile
+from importlib import resources
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -82,6 +83,49 @@ REAL_FIELD_SEG2_PATH = (
 )
 
 
+def _inline_json_schema_defs(schema: dict[str, Any]) -> dict[str, Any]:
+    """Recursively inline `#/$defs/<Name>` pointers so OpenAPI paths are self-contained."""
+    defs = dict(schema.get("$defs", {}))
+
+    def _resolve(node: Any) -> Any:
+        if isinstance(node, list):
+            return [_resolve(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/$defs/"):
+            def_name = ref.removeprefix("#/$defs/")
+            target = defs.get(def_name)
+            if isinstance(target, dict):
+                merged = dict(_resolve(target))
+                for k, v in node.items():
+                    if k != "$ref":
+                        merged[k] = _resolve(v)
+                return merged
+        return {k: _resolve(v) for k, v in node.items() if k != "$defs"}
+
+    out = _resolve(schema)
+    return cast(dict[str, Any], out)
+
+
+def resolve_sample_path(filename: str, sample_dir: Path | None = None) -> Path:
+    """Resolve sample dataset path across repo checkout, configured dir, and wheel assets."""
+    repo_candidate = Path(__file__).resolve().parents[3] / "data" / "sample" / filename
+    if repo_candidate.is_file():
+        return repo_candidate
+    if sample_dir is not None:
+        cfg_candidate = Path(sample_dir) / filename
+        if cfg_candidate.is_file():
+            return cfg_candidate
+    try:
+        asset = resources.files("stratascan.assets.samples").joinpath(filename)
+        if asset.is_file():
+            return Path(str(asset))
+    except (ModuleNotFoundError, FileNotFoundError, TypeError):
+        pass
+    raise FileNotFoundError(f"Bundled sample seismic file '{filename}' could not be located.")
+
+
 def _finite_or_none(value: float) -> float | None:
     return float(value) if np.isfinite(value) else None
 
@@ -108,14 +152,12 @@ def _load_gather_from_source(
     settings: Settings,
 ) -> tuple[SeismicGather, str]:
     if source == "sample":
-        if sample_name == "real_field_seg2":
-            sample_path = REAL_FIELD_SEG2_PATH
-            if not sample_path.exists():
-                sample_path = settings.sample_data_dir / "refrapy_ex2_shot1.dat"
-        else:
-            sample_path = SAMPLE_SEGY_PATH
-            if not sample_path.exists():
-                sample_path = settings.sample_data_dir / "sample_refraction_24ch.sgy"
+        filename = (
+            "refrapy_ex2_shot1.dat"
+            if sample_name == "real_field_seg2"
+            else "sample_refraction_24ch.sgy"
+        )
+        sample_path = resolve_sample_path(filename, sample_dir=settings.sample_data_dir)
         gather = read_seismic_file(sample_path, max_file_size_mb=float(settings.max_upload_mb))
         return gather, sample_path.name
 
@@ -344,7 +386,9 @@ async def health_check(request: Request) -> HealthResponse:
         "requestBody": {
             "required": True,
             "content": {
-                "application/json": {"schema": PickRequest.model_json_schema()},
+                "application/json": {
+                    "schema": _inline_json_schema_defs(PickRequest.model_json_schema())
+                },
                 "multipart/form-data": {
                     "schema": {
                         "type": "object",
@@ -486,7 +530,9 @@ async def pick_first_breaks(request: Request) -> PickResponse:
         "requestBody": {
             "required": True,
             "content": {
-                "application/json": {"schema": SpectrumRequest.model_json_schema()},
+                "application/json": {
+                    "schema": _inline_json_schema_defs(SpectrumRequest.model_json_schema())
+                },
                 "multipart/form-data": {
                     "schema": {
                         "type": "object",
@@ -718,17 +764,20 @@ _MAX_PNG_PIXELS = 25_000_000
 def _validate_and_decode_png(b64_str: str, *, max_bytes: int) -> bytes:
     """Decode base64 PNG safely with size, magic-byte, and IHDR decompression-bomb guards."""
     max_b64_len = int(max_bytes * 4 / 3) + 64
+    limit_mb = max_bytes / (1024 * 1024)
     if len(b64_str) > max_b64_len:
-        limit_mb = max_bytes // (1024 * 1024)
-        raise ValueError(f"Encoded seismogram PNG exceeds maximum allowed size ({limit_mb} MB).")
+        raise ValueError(
+            f"Encoded seismogram PNG exceeds maximum allowed size ({limit_mb:.1f} MB)."
+        )
     try:
         raw = base64.b64decode(b64_str, validate=True)
     except (ValueError, binascii.Error) as exc:
         raise ValueError(f"Invalid base64 seismogram PNG payload: {exc}") from exc
 
     if len(raw) > max_bytes:
-        limit_mb = max_bytes // (1024 * 1024)
-        raise ValueError(f"Decoded seismogram PNG exceeds maximum allowed size ({limit_mb} MB).")
+        raise ValueError(
+            f"Decoded seismogram PNG exceeds maximum allowed size ({limit_mb:.1f} MB)."
+        )
     if len(raw) < 24 or raw[:8] != _PNG_MAGIC or raw[12:16] != b"IHDR":
         raise ValueError("Uploaded seismogram image is not a valid PNG (invalid signature/IHDR).")
 
@@ -750,6 +799,26 @@ def _validate_and_decode_png(b64_str: str, *, max_bytes: int) -> bytes:
 def _verify_and_build_pdf_tbdy_report(payload: PDFReportRequest) -> TBDY2018Report | None:
     """Recompute and verify TBDY 2018 classification deterministically on the server."""
     if payload.model is not None:
+        is_p_wave_model = payload.model.wave_type == "P" or payload.wave_type == "P"
+        claims_measured = payload.model.is_measured_vs or any(
+            ly.is_measured_vs for ly in payload.model.layers
+        )
+        has_unmarked_p_vs = is_p_wave_model and (
+            (payload.model.vs30 is not None and not payload.model.is_empirical_estimate)
+            or any(
+                ly.vs_m_s is not None and not ly.is_empirical_estimate
+                for ly in payload.model.layers
+            )
+        )
+        if is_p_wave_model and (claims_measured or has_unmarked_p_vs):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "P-wave (Vp) models cannot claim measured Vs "
+                    "or code-compliant TBDY 2018 classification."
+                ),
+            )
+
         if payload.model.vs30 is None:
             if payload.tbdy_report is not None:
                 raise HTTPException(
@@ -768,10 +837,11 @@ def _verify_and_build_pdf_tbdy_report(payload: PDFReportRequest) -> TBDY2018Repo
                 status_code=422,
                 detail="Model with Vs30 must contain valid shear-wave velocity layers.",
             )
+        is_emp = payload.model.is_empirical_estimate or not payload.model.is_measured_vs
         vs30_res = compute_vs30(
             vs_layers,
             is_measured_vs=payload.model.is_measured_vs,
-            is_empirical_estimate=payload.model.is_empirical_estimate,
+            is_empirical_estimate=is_emp,
         )
         verified = build_tbdy2018_report(
             vs30_res,
@@ -792,6 +862,16 @@ def _verify_and_build_pdf_tbdy_report(payload: PDFReportRequest) -> TBDY2018Repo
         return None
 
     client_rep = payload.tbdy_report
+    if payload.wave_type == "P" and (
+        client_rep.is_measured_vs
+        or not client_rep.is_empirical_vs_estimate
+        or any(ly.is_measured_vs for ly in client_rep.layers)
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Cannot attach measured-Vs TBDY 2018 report to a P-wave request.",
+        )
+
     expected_cls = classify_tbdy2018(
         client_rep.vs30_m_s,
         special_conditions=payload.special_conditions,
@@ -808,10 +888,11 @@ def _verify_and_build_pdf_tbdy_report(payload: PDFReportRequest) -> TBDY2018Repo
         if ly.vs_m_s is not None
     ]
     if rep_layers:
+        is_emp_standalone = client_rep.is_empirical_vs_estimate or not client_rep.is_measured_vs
         vs30_res = compute_vs30(
             rep_layers,
             is_measured_vs=client_rep.is_measured_vs,
-            is_empirical_estimate=client_rep.is_empirical_vs_estimate,
+            is_empirical_estimate=is_emp_standalone,
         )
         if abs(vs30_res.vs30_m_s - client_rep.vs30_m_s) > 0.5:
             raise HTTPException(

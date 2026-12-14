@@ -183,6 +183,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         return JSONResponse(status_code=400, content=payload.model_dump())
 
+    @application.exception_handler(FileNotFoundError)
+    async def handle_file_not_found(
+        request: Request,
+        exc: FileNotFoundError,
+    ) -> JSONResponse:
+        payload = ErrorResponse(
+            error_code="not_found",
+            message=str(exc),
+            request_id=_request_id_of(request),
+        )
+        return JSONResponse(status_code=404, content=payload.model_dump())
+
     @application.exception_handler(HTTPException)
     async def handle_http_exception(
         request: Request,

@@ -7,11 +7,11 @@ This directory contains lightweight (< 1 MB total) near-surface seismic datasets
 - **Origin:** Generated synthetically by `stratascan.io.synthetic` (3-layer P-wave refraction profile with 15 dB SNR, 50 Hz mains hum, far-offset attenuation, and 1 dead channel at index 11).
 - **License:** MIT (same as StrataScan).
 
-## 2. `refrapy_ex2_shot1.dat`
-- **Format:** SEG-2 (24 channels, 4000 Hz, 1.0 s, offsets 2.5–117.5 m, ~391 KB)
-- **Origin:** Real near-surface seismic refraction field shot (`field_example_02`, shot 1 at `x = -2.5 m`) from the open-source **Refrapy** project by Victor Guedes (`viictorjs/Refrapy`):
+## 2. `refrapy_ex2_shot1.dat`, `refrapy_ex2_shot10.dat` & `refrapy_ex2_picks.sgt`
+- **Format:** SEG-2 (`shot1` forward 24 ch, `shot10` reverse 24 ch, 4000 Hz, 1.0 s, ~391 KB each) + Refrapy human expert `.sgt` pick file (~3.8 KB).
+- **Origin:** Real near-surface seismic refraction field survey (`field_example_02`, shot 1 at `x = -2.5 m` and shot 10 at `x = 221.0 m`) from the open-source **Refrapy** project by Victor Guedes (`viictorjs/Refrapy`):
   - Repository: https://github.com/viictorjs/Refrapy
   - Citation: Guedes, V. J. C. B., Maciel, S. T. R., & Rocha, M. P. (2022). *Refrapy: A Python program for seismic refraction data analysis*. Computers & Geosciences, 159, 105020. https://doi.org/10.1016/j.cageo.2021.105020
-- **Characteristics:** Real shallow refraction record exhibiting strong, low-velocity Rayleigh surface waves (ground roll, 10–30× higher amplitude than first-break head waves) and early near-offset direct arrivals (~5 ms).
-- **Data Leakage Policy:** Strictly excluded from LightGBM training (`train_seed=100`) and validation (`val_seed=200`); evaluated strictly zero-shot.
+- **Characteristics:** Real shallow refraction records exhibiting strong, low-velocity Rayleigh surface waves (ground roll, 10–30× higher amplitude than first-break head waves), early near-offset direct arrivals (~5 ms on shot 1), and 4.29 m of spread topography.
+- **Data Leakage Policy:** Zero real field waveforms are included in LightGBM training (`train_seed=100`) or validation (`val_seed=200`). Note that `refrapy_ex2_shot1.dat` served as an engineering development reference for ground-roll feature design (post-hoc synthetic-to-field evaluation), whereas `refrapy_ex2_shot10.dat` provides a held-out reverse-shot comparison.
 - **License:** MIT License (Copyright (c) Victor Guedes / Refrapy contributors).

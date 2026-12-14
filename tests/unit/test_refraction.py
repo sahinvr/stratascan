@@ -201,3 +201,18 @@ def test_refraction_jacobian_high_bound_and_direct_wave_zero_delay() -> None:
     direct_mask = model.layer_assignments == 0
     assert np.any(direct_mask)
     np.testing.assert_allclose(model.time_term_delays_s[direct_mask], 0.0, atol=1e-12)
+
+
+def test_forward_refraction_and_config_reject_invalid_velocities() -> None:
+    """forward_refraction_traveltimes and RefractionConfig must reject invalid velocity bounds."""
+    offsets = np.array([2.0, 10.0, 20.0], dtype=np.float64)
+    with pytest.raises(ValueError, match="strictly increasing"):
+        forward_refraction_traveltimes(offsets, (1200.0, 600.0), (5.0,))
+    with pytest.raises(ValueError, match="strictly positive"):
+        forward_refraction_traveltimes(offsets, (0.0, 600.0), (5.0,))
+    with pytest.raises(ValueError, match="min_velocity_contrast"):
+        RefractionConfig(
+            min_velocity_m_s=1000.0,
+            max_velocity_m_s=1100.0,
+            min_velocity_contrast=1.2,
+        )

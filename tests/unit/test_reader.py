@@ -402,3 +402,56 @@ def test_positive_delay_start_time_and_split_spread_warning() -> None:
     assert gather.time_axis_s[10] == pytest.approx(0.060)
     assert any("positive uniform delay" in w.lower() for w in gather.warnings)
     assert any("split-spread" in w.lower() for w in gather.warnings)
+
+
+def test_segy_missing_header_y_split_spread_start_time_and_untrimmed_delay(
+    tmp_path: Path,
+) -> None:
+    """Missing all-zero trace headers stay NaN, Y split-spread warns, write_segy keeps DELAY."""
+    from obspy import UTCDateTime
+    from obspy.core.trace import Stats
+    from obspy.io.segy.segy import SEGYTraceHeader
+
+    # 1. Valid siblings + 1 trace with completely unpopulated all-zero SEGYTraceHeader
+    traces = []
+    for idx, y_off in enumerate((-10000, -5000, 0, 5000, 10000)):
+        tr = Trace(
+            data=np.linspace(0.0, 1.0, 64, dtype=np.float32) + idx,
+            header=Stats(
+                {"sampling_rate": 1000.0, "npts": 64, "starttime": UTCDateTime(2026, 1, 1)}
+            ),
+        )
+        hdr = SEGYTraceHeader()
+        if idx != 2:
+            hdr.scalar_to_be_applied_to_all_coordinates = -1000
+            hdr.coordinate_units = 1
+            hdr.source_coordinate_x = 0
+            hdr.source_coordinate_y = 0
+            hdr.group_coordinate_x = 0
+            hdr.group_coordinate_y = y_off
+        tr.stats.segy = {"trace_header": hdr}
+        traces.append(tr)
+
+    y_split = stream_to_gather(Stream(traces), file_format="SEGY")
+    assert not np.isfinite(y_split.offsets_m[2])
+    assert any("split-spread" in w.lower() for w in y_split.warnings)
+    assert any("missing offset geometry" in w.lower() for w in y_split.warnings)
+
+    # 2. write_segy -> read_seismic_file roundtrip preserves positive start_time_s
+    delayed = SeismicGather(
+        traces=np.ones((4, 64), dtype=np.float64) * np.arange(64)[np.newaxis, :],
+        sampling_rate_hz=1000.0,
+        offsets_m=np.array([2.0, 4.0, 6.0, 8.0], dtype=np.float64),
+        file_format="SYNTHETIC",
+        start_time_s=0.050,
+    )
+    reloaded = read_seismic_file(write_segy(delayed, tmp_path / "delayed.sgy"))
+    assert reloaded.start_time_s == pytest.approx(0.050)
+
+    # 3. Untrimmed negative DELAY emits explicit warning
+    tr_neg = Trace(
+        data=np.sin(np.linspace(0.0, 4.0, 100)),
+        header={"sampling_rate": 1000.0, "seg2": {"DELAY": "-0.020", "RECEIVER_LOCATION": "5.0"}},
+    )
+    untrimmed = stream_to_gather(Stream([tr_neg]), file_format="SEG2", trim_pretrigger=False)
+    assert any("not trimmed" in w.lower() for w in untrimmed.warnings)

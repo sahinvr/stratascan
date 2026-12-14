@@ -10,8 +10,8 @@ import json
 from dataclasses import asdict, dataclass
 from importlib import resources
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-import lightgbm as lgb
 import numpy as np
 from numpy.typing import NDArray
 from scipy import ndimage
@@ -34,7 +34,22 @@ from stratascan.picking.features import (
 )
 from stratascan.preprocessing.filters import PreprocessedGather, PreprocessingConfig
 
+if TYPE_CHECKING:
+    import lightgbm as lgb
+
 logger = get_logger(__name__)
+
+
+def _import_lightgbm() -> Any:
+    """Import `lightgbm` lazily so core picking/UI installs work without ML dependencies."""
+    try:
+        import lightgbm as lgb_mod
+    except ImportError as exc:
+        raise ImportError(
+            "LightGBM is required for ML first-break picking. "
+            "Install optional ML dependencies via `pip install 'stratascan[ml]'`."
+        ) from exc
+    return lgb_mod
 
 DEFAULT_MODEL_FILENAME = "first_break_lgbm.txt"
 DEFAULT_MODEL_PATH = (
@@ -432,6 +447,7 @@ def _generate_split_dataset(
 
 def train_lightgbm_picker(config: TrainingConfig | None = None) -> TrainingSummary:
     """Train a compact LightGBM onset picker on leakage-free synthetic splits and save artifact."""
+    lgb = _import_lightgbm()
     cfg = config if config is not None else TrainingConfig()
     prep_base_cfg = PreprocessingConfig()
 
@@ -557,6 +573,7 @@ class LightGBMFirstBreakPicker:
     """Loaded LightGBM first-break picker supporting dual-phase gather inference."""
 
     def __init__(self, config: MLPickerConfig | None = None) -> None:
+        lgb_mod = _import_lightgbm()
         self.config = config if config is not None else MLPickerConfig()
         model_path = resolve_model_path(explicit_path=self.config.model_path)
         self.model_path = model_path
@@ -565,7 +582,7 @@ class LightGBMFirstBreakPicker:
                 f"LightGBM model artifact not found at '{model_path}'. "
                 "Run `train_lightgbm_picker()` first."
             )
-        self._booster = lgb.Booster(model_file=str(model_path))
+        self._booster: lgb.Booster = lgb_mod.Booster(model_file=str(model_path))
         model_features = tuple(self._booster.feature_name())
         if model_features != FEATURE_NAMES:
             raise ValueError(

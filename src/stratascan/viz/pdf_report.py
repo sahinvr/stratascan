@@ -363,8 +363,8 @@ def build_engineering_pdf_report(data: PDFReportInput) -> bytes:
         pdf.set_y(max(box_y + box_h + 2.0, pdf.get_y() + 2.0))
         pdf.set_line_width(0.2)
 
-        # Prominent warning banners for empirical estimates or ZF triggers
-        if rep.is_empirical_vs_estimate:
+        # Prominent warning banners for empirical/non-measured estimates or ZF triggers
+        if rep.is_empirical_vs_estimate or not rep.is_measured_vs:
             pdf.set_fill_color(254, 243, 199)
             pdf.set_draw_color(217, 119, 6)
             pdf.set_text_color(146, 64, 14)

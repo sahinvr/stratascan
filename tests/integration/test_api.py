@@ -548,10 +548,31 @@ def test_pick_endpoint_supports_sh_wave_type(client: TestClient) -> None:
 
 
 def test_openapi_schema_documents_json_and_multipart_bodies(client: TestClient) -> None:
-    """OpenAPI schema documents application/json and multipart/form-data for /pick & /spectrum."""
+    """OpenAPI schema documents valid JSON+multipart schemas with zero broken $ref pointers."""
     resp = client.get("/openapi.json")
     assert resp.status_code == 200
     spec = resp.json()
+
+    def _walk_refs(node: object) -> list[str]:
+        refs: list[str] = []
+        if isinstance(node, dict):
+            ref = node.get("$ref")
+            if isinstance(ref, str):
+                refs.append(ref)
+            for v in node.values():
+                refs.extend(_walk_refs(v))
+        elif isinstance(node, list):
+            for item in node:
+                refs.extend(_walk_refs(item))
+        return refs
+
+    for ref in _walk_refs(spec):
+        assert ref.startswith("#/"), f"Unexpected external $ref: {ref}"
+        cur: object = spec
+        for part in ref[2:].split("/"):
+            assert isinstance(cur, dict) and part in cur, f"Broken OpenAPI $ref: {ref}"
+            cur = cur[part]
+
     for path in ("/api/v1/pick", "/api/v1/spectrum"):
         op = spec["paths"][path]["post"]
         content = op["requestBody"]["content"]
@@ -559,3 +580,86 @@ def test_openapi_schema_documents_json_and_multipart_bodies(client: TestClient) 
         assert "multipart/form-data" in content
         props = content["multipart/form-data"]["schema"]["properties"]
         assert "file" in props and "options" in props
+
+
+def test_pdf_trust_boundary_rejects_p_wave_measured_vs_forge_and_handles_404(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PDF endpoint rejects P-wave measured_vs=True forgery (422) and returns 404 when missing."""
+    forged_p_model = {
+        "wave_type": "P",
+        "n_layers": 1,
+        "resolved_depth_m": 30.0,
+        "trigger_delay_s": 0.0,
+        "crossover_distances_m": [],
+        "offsets_m": [2.0, 4.0, 6.0],
+        "observed_times_ms": [2.0, 4.0, 6.0],
+        "predicted_times_ms": [2.0, 4.0, 6.0],
+        "layer_assignments": [0, 0, 0],
+        "rmse_ms": 0.0,
+        "mae_ms": 0.0,
+        "r_squared": 1.0,
+        "is_measured_vs": True,
+        "is_empirical_estimate": False,
+        "layers": [
+            {
+                "layer_index": 1,
+                "wave_type": "P",
+                "velocity_m_s": 1600.0,
+                "thickness_m": 30.0,
+                "top_depth_m": 0.0,
+                "bottom_depth_m": 30.0,
+                "intercept_time_s": 0.0,
+                "vp_m_s": 1600.0,
+                "vs_m_s": 1600.0,
+                "is_measured_vs": True,
+                "is_empirical_estimate": False,
+            }
+        ],
+        "vs30": {
+            "vs30_m_s": 1600.0,
+            "resolved_depth_m": 30.0,
+            "extrapolated": False,
+            "extrapolated_thickness_m": 0.0,
+            "extrapolation_method": "none",
+            "is_measured_vs": True,
+            "is_empirical_estimate": False,
+            "warnings": [],
+        },
+        "warnings": [],
+    }
+    resp_forge = client.post(
+        "/api/v1/report/pdf",
+        json={"site_id": "FORGE-P", "wave_type": "P", "model": forged_p_model},
+    )
+    assert resp_forge.status_code == 422
+
+    # Valid P-wave model with vs30=None and no tbdy_report renders cleanly
+    valid_vp_model = dict(forged_p_model)
+    valid_vp_model["is_measured_vs"] = False
+    valid_vp_model["vs30"] = None
+    valid_vp_model["layers"] = [
+        {
+            **forged_p_model["layers"][0],  # type: ignore[index]
+            "vs_m_s": None,
+            "is_measured_vs": False,
+        }
+    ]
+    resp_valid_p = client.post(
+        "/api/v1/report/pdf",
+        json={"site_id": "VALID-P", "wave_type": "P", "model": valid_vp_model},
+    )
+    assert resp_valid_p.status_code == 200
+    assert resp_valid_p.content[:5] == b"%PDF-"
+
+    # Missing bundled sample file maps FileNotFoundError -> 404 (never 500)
+    from stratascan.api import routes
+
+    def _raise_not_found(*_args: object, **_kwargs: object) -> Path:
+        raise FileNotFoundError("Missing bundled sample")
+
+    monkeypatch.setattr(routes, "resolve_sample_path", _raise_not_found)
+    resp_404 = client.post("/api/v1/pick", json={"source": "sample"})
+    assert resp_404.status_code == 404
+    assert resp_404.json()["error_code"] == "not_found"

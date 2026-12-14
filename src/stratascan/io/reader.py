@@ -49,6 +49,8 @@ class TraceMetadata:
     offset_m: float | None = None
     receiver_x_m: float | None = None
     source_x_m: float | None = None
+    receiver_y_m: float | None = None
+    source_y_m: float | None = None
     delay_s: float = 0.0
     is_dead: bool = False
 
@@ -218,12 +220,20 @@ def _extract_segy_metadata(trace: Trace, idx: int, is_dead: bool) -> TraceMetada
 
     source_x_m: float | None = None
     receiver_x_m: float | None = None
+    source_y_m: float | None = None
+    receiver_y_m: float | None = None
     offset_m: float | None = None
 
+    coord_units = _parse_int(getattr(header, "coordinate_units", None), default=0)
     has_coords = any(
         val is not None and val != 0.0 for val in (raw_src_x, raw_src_y, raw_grp_x, raw_grp_y)
     )
-    if has_coords:
+    has_declared_origin_coords = (
+        (coord_scalar != 0 or coord_units != 0)
+        and raw_src_x is not None
+        and raw_grp_x is not None
+    )
+    if has_coords or has_declared_origin_coords:
         source_x_m = (raw_src_x or 0.0) * multiplier
         receiver_x_m = (raw_grp_x or 0.0) * multiplier
         source_y_m = (raw_src_y or 0.0) * multiplier
@@ -240,6 +250,8 @@ def _extract_segy_metadata(trace: Trace, idx: int, is_dead: bool) -> TraceMetada
         offset_m=offset_m,
         receiver_x_m=receiver_x_m,
         source_x_m=source_x_m,
+        receiver_y_m=receiver_y_m,
+        source_y_m=source_y_m,
         delay_s=delay_ms / 1000.0,
         is_dead=is_dead,
     )
@@ -393,23 +405,6 @@ def stream_to_gather(
 
     traces_matrix = np.vstack(trace_rows)
 
-    # Resolve zero-offset (shot-colocated) SEG-Y traces when sibling traces carry valid geometry
-    if file_format == "SEGY" and any(
-        m.offset_m is not None and m.offset_m > 0.0 for m in metadata_list
-    ):
-        for idx, meta in enumerate(metadata_list):
-            if meta.offset_m is None:
-                metadata_list[idx] = TraceMetadata(
-                    channel_index=meta.channel_index,
-                    channel_number=meta.channel_number,
-                    offset_m=0.0,
-                    receiver_x_m=0.0 if meta.receiver_x_m is None else meta.receiver_x_m,
-                    source_x_m=0.0 if meta.source_x_m is None else meta.source_x_m,
-                    delay_s=meta.delay_s,
-                    is_dead=meta.is_dead,
-                )
-                offsets_list[idx] = 0.0
-
     # Handle uniform negative pre-trigger DELAY (trim) and uniform positive DELAY (start_time_s)
     start_time_s = 0.0
     if metadata_list:
@@ -429,6 +424,8 @@ def stream_to_gather(
                             offset_m=m.offset_m,
                             receiver_x_m=m.receiver_x_m,
                             source_x_m=m.source_x_m,
+                            receiver_y_m=m.receiver_y_m,
+                            source_y_m=m.source_y_m,
                             delay_s=0.0,
                             is_dead=_is_trace_dead(traces_matrix[idx]),
                         )
@@ -438,6 +435,16 @@ def stream_to_gather(
                     f"Trimmed {pre_samples} pre-trigger sample(s) ({-first_delay:.3f} s) from "
                     f"uniform negative DELAY header so t=0 aligns with shot trigger."
                 )
+            else:
+                warnings_list.append(
+                    f"Negative DELAY ({first_delay:.4f} s, {pre_samples} samples) could not be "
+                    "trimmed without leaving <16 trace samples; timing referenced to 0.0 s."
+                )
+        elif first_delay < -1e-6:
+            warnings_list.append(
+                f"Negative DELAY ({first_delay:.4f} s) was not trimmed; "
+                "timing remains referenced to file start (0.0 s)."
+            )
         elif first_delay > 1e-6 and delay_span <= 1e-4:
             start_time_s = float(first_delay)
             warnings_list.append(
@@ -450,13 +457,24 @@ def stream_to_gather(
                 f"(range {min(delays):.4f}..{max(delays):.4f} s); timing referenced to 0.0 s."
             )
 
-    # Warn on split-spread geometry (receivers on both sides of source)
+    # Warn on split-spread geometry along whichever survey axis (X or Y) spans the line
     signed_x = [
         m.receiver_x_m - m.source_x_m
         for m in metadata_list
         if m.receiver_x_m is not None and m.source_x_m is not None
     ]
-    if sum(1 for d in signed_x if d < -1e-6) >= 2 and sum(1 for d in signed_x if d > 1e-6) >= 2:
+    signed_y = [
+        m.receiver_y_m - m.source_y_m
+        for m in metadata_list
+        if m.receiver_y_m is not None and m.source_y_m is not None
+    ]
+    x_span = (max(signed_x) - min(signed_x)) if len(signed_x) >= 2 else 0.0
+    y_span = (max(signed_y) - min(signed_y)) if len(signed_y) >= 2 else 0.0
+    signed_axis = signed_y if y_span > x_span else signed_x
+    if (
+        sum(1 for d in signed_axis if d < -1e-6) >= 2
+        and sum(1 for d in signed_axis if d > 1e-6) >= 2
+    ):
         warnings_list.append(
             "Split-spread geometry detected (receivers on both sides of source); 1D single-sided "
             "inversion folds signed offsets into |offset| and may average dipping-layer velocities."
@@ -539,6 +557,8 @@ def write_segy(
         segy_hdr.trace_identification_code = 1  # Seismic data
         segy_hdr.number_of_samples_in_this_trace = gather.n_samples
         segy_hdr.sample_interval_in_ms_for_this_trace = dt_microseconds
+        if gather.start_time_s != 0.0:
+            segy_hdr.delay_recording_time = int(round(gather.start_time_s * 1000.0))
 
         offset_m = float(gather.offsets_m[idx])
         if np.isfinite(offset_m):

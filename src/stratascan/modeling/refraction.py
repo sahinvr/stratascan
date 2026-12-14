@@ -59,6 +59,10 @@ class RefractionConfig:
             raise ValueError("min_velocity_contrast must be > 1.0.")
         if self.min_velocity_m_s <= 0.0 or self.max_velocity_m_s <= self.min_velocity_m_s:
             raise ValueError("Velocity bounds must satisfy 0 < min_velocity < max_velocity.")
+        if self.max_velocity_m_s <= self.min_velocity_m_s * self.min_velocity_contrast:
+            raise ValueError(
+                "max_velocity_m_s must exceed min_velocity_m_s * min_velocity_contrast."
+            )
         if self.trigger_delay_s is not None and self.trigger_delay_s < 0.0:
             raise ValueError("trigger_delay_s must be >= 0 when provided.")
         if self.bic_noise_floor_s <= 0.0:
@@ -120,6 +124,15 @@ def forward_refraction_traveltimes(
     """Compute exact 1-3 layer first-arrival traveltimes, layer IDs, and effective intercepts."""
     x = np.asarray(offsets_m, dtype=np.float64)
     n_layers = len(velocities_m_s)
+    if n_layers == 0:
+        raise ValueError("velocities_m_s must contain at least one velocity.")
+    if any(not np.isfinite(v) or v <= 0.0 for v in velocities_m_s):
+        raise ValueError("All layer velocities must be finite and strictly positive.")
+    for i in range(1, n_layers):
+        if velocities_m_s[i] <= velocities_m_s[i - 1]:
+            raise ValueError(
+                f"velocities_m_s must be strictly increasing, got {velocities_m_s}."
+            )
     if len(thicknesses_m) != n_layers - 1:
         raise ValueError("thicknesses_m must have length len(velocities_m_s) - 1.")
 
@@ -133,7 +146,7 @@ def forward_refraction_traveltimes(
         for j in range(k):
             vj = velocities_m_s[j]
             hj = thicknesses_m[j]
-            rad = np.sqrt(max(vk * vk - vj * vj, 1e-12))
+            rad = np.sqrt(vk * vk - vj * vj)
             ti_k += (2.0 * hj * rad) / (vj * vk)
         intercepts.append(ti_k)
 
@@ -240,7 +253,7 @@ def _refine_model_nonlinear(
     v_prev_init = v1_init
     for i in range(1, k):
         v_lo = v_prev_init * c_min
-        v_hi = cfg.max_velocity_m_s / (c_min ** (k - 1 - i))
+        v_hi = max(v_lo + 1e-6, cfg.max_velocity_m_s / (c_min ** (k - 1 - i)))
         span = max(v_hi - v_lo, 1e-6)
         u_init = float(np.clip((init_velocities[i] - v_lo) / span, 0.02, 0.98))
         p0_list.append(u_init)
