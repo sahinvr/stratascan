@@ -1,6 +1,6 @@
 {
-  "model_path": "/Users/roji/Desktop/stratascan/models/first_break_lgbm.txt",
-  "meta_path": "/Users/roji/Desktop/stratascan/models/first_break_lgbm.meta.json",
+  "model_path": "first_break_lgbm.txt",
+  "meta_path": "first_break_lgbm.meta.json",
   "model_size_bytes": 714110,
   "train_seed": 100,
   "val_seed": 200,

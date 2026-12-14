@@ -1204,6 +1204,7 @@ def main() -> None:
                     "xai_summary": xai_pdf_text,
                     "model": current_model,
                     "tbdy_report": current_report["report"] if current_report is not None else None,
+                    "special_conditions": special_conds,
                     "seismogram_png_b64": base64.b64encode(png_bytes).decode("ascii"),
                 }
                 st.session_state["pdf_cache"][pdf_cache_key] = client.report_pdf(pdf_payload)

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import struct
 from pathlib import Path
 
 import numpy as np
@@ -28,13 +30,16 @@ def client() -> TestClient:
 
 
 def test_health_endpoint(client: TestClient) -> None:
-    """GET /health should report ok, loaded LightGBM artifact, and X-Request-ID header."""
-    resp = client.get("/health")
+    """GET /health should report ok, model_name without exposing host paths, and CORS headers."""
+    resp = client.get("/health", headers={"Origin": "http://localhost:8501"})
     assert resp.status_code == 200
     assert "X-Request-ID" in resp.headers
+    assert resp.headers.get("access-control-allow-origin") == "http://localhost:8501"
     body = resp.json()
     assert body["status"] == "ok"
     assert body["model_loaded"] is True
+    assert body["model_name"] == "first_break_lgbm.txt"
+    assert "model_path" not in body
     assert body["environment"] == "test"
 
 
@@ -400,3 +405,108 @@ def test_pdf_report_endpoint_sh_tbdy_and_p_wave_guard(client: TestClient) -> Non
     )
     assert bad_pdf.status_code == 400
     assert bad_pdf.json()["error_code"] == "bad_request"
+
+
+def test_pdf_trust_boundary_and_png_dos_guards(client: TestClient) -> None:
+    """Server must reject forged TBDY claims (422) and invalid/oversized/bomb PNGs (400)."""
+    # 1. Forged standalone tbdy_report (Vs30=120 m/s claiming ZA instead of ZE)
+    forged_report = {
+        "standard": "TBDY 2018 (Table 16.1)",
+        "site_id": "FORGE",
+        "classification": {
+            "soil_class": "ZA",
+            "base_vs30_class": "ZA",
+            "vs30_m_s": 120.0,
+            "vs30_threshold_rule": "Vs30 > 1500 m/s",
+            "description_tr": "Forged",
+            "description_en": "Forged",
+            "requires_site_specific_study": False,
+        },
+        "vs30_m_s": 120.0,
+        "resolved_depth_m": 30.0,
+        "extrapolated_to_30m": False,
+        "extrapolated_thickness_m": 0.0,
+        "extrapolation_method": "none",
+        "is_measured_vs": True,
+        "is_empirical_vs_estimate": False,
+        "code_compliance_status": "measured_vs_full_30m_compliant",
+    }
+    resp_forge = client.post(
+        "/api/v1/report/pdf",
+        json={"site_id": "FORGE", "tbdy_report": forged_report},
+    )
+    assert resp_forge.status_code == 422
+
+    # 2. P-wave (Vp-only) model with attached tbdy_report must be rejected (422)
+    vp_model = {
+        "wave_type": "P",
+        "n_layers": 1,
+        "resolved_depth_m": 0.0,
+        "trigger_delay_s": 0.0,
+        "crossover_distances_m": [],
+        "offsets_m": [2.0, 4.0, 6.0],
+        "observed_times_ms": [4.0, 8.0, 12.0],
+        "predicted_times_ms": [4.0, 8.0, 12.0],
+        "layer_assignments": [0, 0, 0],
+        "rmse_ms": 0.0,
+        "mae_ms": 0.0,
+        "r_squared": 1.0,
+        "is_measured_vs": False,
+        "is_empirical_estimate": False,
+        "layers": [
+            {
+                "layer_index": 1,
+                "wave_type": "P",
+                "velocity_m_s": 500.0,
+                "thickness_m": None,
+                "top_depth_m": 0.0,
+                "bottom_depth_m": None,
+                "intercept_time_s": 0.0,
+                "vp_m_s": 500.0,
+                "vs_m_s": None,
+                "is_measured_vs": False,
+                "is_empirical_estimate": False,
+            }
+        ],
+        "vs30": None,
+        "warnings": [],
+    }
+    resp_vp_tbdy = client.post(
+        "/api/v1/report/pdf",
+        json={"site_id": "VP-FORGE", "model": vp_model, "tbdy_report": forged_report},
+    )
+    assert resp_vp_tbdy.status_code == 422
+
+    # 3. Non-PNG payload (invalid magic bytes) must be rejected (400)
+    bad_magic_b64 = base64.b64encode(b"GIF89a" + b"\x00" * 32).decode("ascii")
+    resp_magic = client.post(
+        "/api/v1/report/pdf",
+        json={"site_id": "MAGIC", "seismogram_png_b64": bad_magic_b64},
+    )
+    assert resp_magic.status_code == 400
+
+    # 4. Decompression-bomb IHDR dimensions (12000x12000) must be rejected (400)
+    ihdr_payload = struct.pack(">IIBBBBB", 12000, 12000, 8, 2, 0, 0, 0)
+    fake_png = (
+        b"\x89PNG\r\n\x1a\n"
+        + struct.pack(">I", 13)
+        + b"IHDR"
+        + ihdr_payload
+        + b"\x00\x00\x00\x00"
+    )
+    bomb_b64 = base64.b64encode(fake_png).decode("ascii")
+    resp_bomb = client.post(
+        "/api/v1/report/pdf",
+        json={"site_id": "BOMB", "seismogram_png_b64": bomb_b64},
+    )
+    assert resp_bomb.status_code == 400
+
+    # 5. Oversized base64 payload (> 5 MB) must be rejected (400)
+    huge_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * (5 * 1024 * 1024 + 256)).decode(
+        "ascii"
+    )
+    resp_huge = client.post(
+        "/api/v1/report/pdf",
+        json={"site_id": "HUGE", "seismogram_png_b64": huge_b64},
+    )
+    assert resp_huge.status_code == 400

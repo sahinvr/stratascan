@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
@@ -21,9 +22,9 @@ from stratascan.config import Settings, get_settings
 from stratascan.io.reader import SeismicIOError, SeismicValidationError, UnsupportedFormatError
 from stratascan.logging import configure_logging, get_logger
 from stratascan.picking.ml_picker import (
-    DEFAULT_MODEL_PATH,
     LightGBMFirstBreakPicker,
     MLPickerConfig,
+    resolve_model_path,
 )
 
 logger = get_logger(__name__)
@@ -47,13 +48,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ),
     )
     application.state.settings = cfg
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=cfg.cors_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Content-Type", "X-Request-ID"],
+    )
     application.add_middleware(GZipMiddleware, minimum_size=1024)
 
-    # Preload lightweight LightGBM picker artifact if present
+    # Preload lightweight LightGBM picker artifact via multi-tier path resolver
+    resolved_model = resolve_model_path(models_dir=cfg.models_dir)
     picker: LightGBMFirstBreakPicker | None = None
-    if DEFAULT_MODEL_PATH.exists():
-        picker = LightGBMFirstBreakPicker(MLPickerConfig(model_path=DEFAULT_MODEL_PATH))
+    if resolved_model.is_file():
+        picker = LightGBMFirstBreakPicker(MLPickerConfig(model_path=resolved_model))
     application.state.ml_picker = picker
+    application.state.model_name = resolved_model.name if picker is not None else None
 
     @application.middleware("http")
     async def request_logging_middleware(

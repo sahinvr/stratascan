@@ -19,7 +19,8 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
         "STRATASCAN_LOG_LEVEL",
         "STRATASCAN_LOG_FORMAT",
         "STRATASCAN_MAX_UPLOAD_MB",
-        "STRATASCAN_API_PORT",
+        "STRATASCAN_MAX_PDF_IMAGE_MB",
+        "STRATASCAN_MODELS_DIR",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -27,10 +28,11 @@ def test_settings_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.env == "development"
     assert settings.log_level == "INFO"
     assert settings.log_format == "console"
-    assert settings.data_dir == Path("data")
+    assert settings.sample_data_dir == Path("data/sample")
+    assert settings.models_dir == Path("models")
     assert settings.max_upload_mb == 25
-    assert settings.default_sampling_rate_hz == 2000.0
-    assert settings.api_port == 8000
+    assert settings.max_pdf_image_mb == 5.0
+    assert "http://localhost:8501" in settings.cors_origins
 
 
 def test_settings_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -39,7 +41,7 @@ def test_settings_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("STRATASCAN_LOG_LEVEL", "DEBUG")
     monkeypatch.setenv("STRATASCAN_LOG_FORMAT", "json")
     monkeypatch.setenv("STRATASCAN_MAX_UPLOAD_MB", "50")
-    monkeypatch.setenv("STRATASCAN_API_PORT", "9090")
+    monkeypatch.setenv("STRATASCAN_MAX_PDF_IMAGE_MB", "8.5")
 
     get_settings.cache_clear()
     try:
@@ -48,7 +50,7 @@ def test_settings_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
         assert settings.log_level == "DEBUG"
         assert settings.log_format == "json"
         assert settings.max_upload_mb == 50
-        assert settings.api_port == 9090
+        assert settings.max_pdf_image_mb == 8.5
     finally:
         get_settings.cache_clear()
 
@@ -59,7 +61,7 @@ def test_settings_validation_bounds() -> None:
         Settings(_env_file=None, max_upload_mb=0)  # type: ignore[call-arg]
 
     with pytest.raises(ValidationError):
-        Settings(_env_file=None, api_port=70000)  # type: ignore[call-arg]
+        Settings(_env_file=None, max_pdf_image_mb=0.0)  # type: ignore[call-arg]
 
 
 @pytest.mark.parametrize("log_format", ["console", "json"])

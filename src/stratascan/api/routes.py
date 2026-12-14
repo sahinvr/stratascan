@@ -6,6 +6,7 @@ import base64
 import binascii
 import json
 import re
+import struct
 import tempfile
 from pathlib import Path
 from typing import cast
@@ -57,9 +58,13 @@ from stratascan.modeling.vs30 import (
 )
 from stratascan.picking.ensemble import ConfidenceLevel, EnsembleConfig, pick_gather_ensemble
 from stratascan.picking.features import preprocess_dual_phase
-from stratascan.picking.ml_picker import DEFAULT_MODEL_PATH, LightGBMFirstBreakPicker
+from stratascan.picking.ml_picker import LightGBMFirstBreakPicker
 from stratascan.preprocessing.filters import PreprocessingConfig
-from stratascan.standards.tbdy2018 import TBDY2018Report, build_tbdy2018_report
+from stratascan.standards.tbdy2018 import (
+    TBDY2018Report,
+    build_tbdy2018_report,
+    classify_tbdy2018,
+)
 from stratascan.viz.pdf_report import (
     PDFReportInput,
     PDFReportLayer,
@@ -322,12 +327,13 @@ async def health_check(request: Request) -> HealthResponse:
     """Return service health and LightGBM model readiness."""
     settings = cast(Settings, request.app.state.settings)
     picker = cast(LightGBMFirstBreakPicker | None, request.app.state.ml_picker)
+    model_name = cast(str | None, getattr(request.app.state, "model_name", None))
     return HealthResponse(
         status="ok",
         version=__version__,
         environment=settings.env,
         model_loaded=picker is not None,
-        model_path=str(DEFAULT_MODEL_PATH),
+        model_name=model_name if picker is not None else None,
     )
 
 
@@ -648,14 +654,163 @@ async def generate_tbdy2018_report_endpoint(payload: ReportRequest) -> ReportRes
     )
 
 
-def _render_pdf_sync(payload: PDFReportRequest) -> bytes:
-    """Build velocity figure (when model is present) and render printable PDF bytes."""
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_MAX_PNG_DIM = 6000
+_MAX_PNG_PIXELS = 25_000_000
+
+
+def _validate_and_decode_png(b64_str: str, *, max_bytes: int) -> bytes:
+    """Decode base64 PNG safely with size, magic-byte, and IHDR decompression-bomb guards."""
+    max_b64_len = int(max_bytes * 4 / 3) + 64
+    if len(b64_str) > max_b64_len:
+        limit_mb = max_bytes // (1024 * 1024)
+        raise ValueError(f"Encoded seismogram PNG exceeds maximum allowed size ({limit_mb} MB).")
+    try:
+        raw = base64.b64decode(b64_str, validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise ValueError(f"Invalid base64 seismogram PNG payload: {exc}") from exc
+
+    if len(raw) > max_bytes:
+        limit_mb = max_bytes // (1024 * 1024)
+        raise ValueError(f"Decoded seismogram PNG exceeds maximum allowed size ({limit_mb} MB).")
+    if len(raw) < 24 or raw[:8] != _PNG_MAGIC or raw[12:16] != b"IHDR":
+        raise ValueError("Uploaded seismogram image is not a valid PNG (invalid signature/IHDR).")
+
+    width, height = struct.unpack(">II", raw[16:24])
+    if (
+        width < 1
+        or height < 1
+        or width > _MAX_PNG_DIM
+        or height > _MAX_PNG_DIM
+        or (width * height) > _MAX_PNG_PIXELS
+    ):
+        raise ValueError(
+            f"PNG image dimensions ({width}x{height}) exceed safety limits "
+            f"(max {_MAX_PNG_DIM}x{_MAX_PNG_DIM}, {_MAX_PNG_PIXELS:,} pixels)."
+        )
+    return raw
+
+
+def _verify_and_build_pdf_tbdy_report(payload: PDFReportRequest) -> TBDY2018Report | None:
+    """Recompute and verify TBDY 2018 classification deterministically on the server."""
+    if payload.model is not None:
+        if payload.model.vs30 is None:
+            if payload.tbdy_report is not None:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Cannot attach TBDY 2018 report to a P-wave (Vp-only) model.",
+                )
+            return None
+
+        vs_layers = [
+            VsLayer(thickness_m=ly.thickness_m, vs_m_s=ly.vs_m_s)
+            for ly in payload.model.layers
+            if ly.vs_m_s is not None
+        ]
+        if not vs_layers:
+            raise HTTPException(
+                status_code=422,
+                detail="Model with Vs30 must contain valid shear-wave velocity layers.",
+            )
+        vs30_res = compute_vs30(
+            vs_layers,
+            is_measured_vs=payload.model.is_measured_vs,
+            is_empirical_estimate=payload.model.is_empirical_estimate,
+        )
+        verified = build_tbdy2018_report(
+            vs30_res,
+            special_conditions=payload.special_conditions,
+            site_id=payload.site_id,
+        )
+        if payload.tbdy_report is not None and (
+            payload.tbdy_report.classification.soil_class != verified.classification.soil_class
+            or abs(payload.tbdy_report.vs30_m_s - verified.vs30_m_s) > 0.5
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="Client tbdy_report conflicts with deterministic server TBDY 2018 rules.",
+            )
+        return verified
+
+    if payload.tbdy_report is None:
+        return None
+
+    client_rep = payload.tbdy_report
+    expected_cls = classify_tbdy2018(
+        client_rep.vs30_m_s,
+        special_conditions=payload.special_conditions,
+    )
+    if client_rep.classification.soil_class != expected_cls.soil_class:
+        raise HTTPException(
+            status_code=422,
+            detail="Client tbdy_report soil_class conflicts with deterministic TBDY 2018 rules.",
+        )
+
+    rep_layers = [
+        VsLayer(thickness_m=ly.thickness_m, vs_m_s=ly.vs_m_s)
+        for ly in client_rep.layers
+        if ly.vs_m_s is not None
+    ]
+    if rep_layers:
+        vs30_res = compute_vs30(
+            rep_layers,
+            is_measured_vs=client_rep.is_measured_vs,
+            is_empirical_estimate=client_rep.is_empirical_vs_estimate,
+        )
+        if abs(vs30_res.vs30_m_s - client_rep.vs30_m_s) > 0.5:
+            raise HTTPException(
+                status_code=422,
+                detail="Client tbdy_report vs30_m_s is inconsistent with its layer velocities.",
+            )
+        return build_tbdy2018_report(
+            vs30_res,
+            special_conditions=payload.special_conditions,
+            site_id=payload.site_id,
+        )
+
+    extrap = client_rep.resolved_depth_m < 30.0
+    extrap_thick = max(30.0 - client_rep.resolved_depth_m, 0.0) if extrap else 0.0
+    vs30_res = Vs30Result(
+        vs30_m_s=client_rep.vs30_m_s,
+        target_depth_m=30.0,
+        resolved_depth_m=client_rep.resolved_depth_m,
+        total_travel_time_s=30.0 / client_rep.vs30_m_s,
+        extrapolated=extrap,
+        extrapolated_thickness_m=extrap_thick,
+        extrapolation_method="bottom_layer_constant" if extrap else "none",
+        contributions=(
+            Vs30LayerContribution(
+                layer_index=1,
+                top_depth_m=0.0,
+                bottom_depth_m=30.0,
+                thickness_used_m=30.0,
+                vs_m_s=client_rep.vs30_m_s,
+                travel_time_s=30.0 / client_rep.vs30_m_s,
+                is_extrapolated=extrap,
+            ),
+        ),
+        is_measured_vs=client_rep.is_measured_vs and not client_rep.is_empirical_vs_estimate,
+        is_empirical_estimate=client_rep.is_empirical_vs_estimate,
+        warnings=(),
+    )
+    return build_tbdy2018_report(
+        vs30_res,
+        special_conditions=payload.special_conditions,
+        site_id=payload.site_id,
+    )
+
+
+def _render_pdf_sync(payload: PDFReportRequest, settings: Settings) -> bytes:
+    """Verify TBDY report server-side, build velocity figure, and render printable PDF bytes."""
     seismogram_png: bytes | None = None
     if payload.seismogram_png_b64:
-        try:
-            seismogram_png = base64.b64decode(payload.seismogram_png_b64, validate=True)
-        except (ValueError, binascii.Error) as exc:
-            raise ValueError(f"Invalid base64 seismogram PNG payload: {exc}") from exc
+        max_img_bytes = int(settings.max_pdf_image_mb * 1024 * 1024)
+        seismogram_png = _validate_and_decode_png(
+            payload.seismogram_png_b64,
+            max_bytes=max_img_bytes,
+        )
+
+    verified_tbdy = _verify_and_build_pdf_tbdy_report(payload)
 
     layers_pdf: list[PDFReportLayer] = []
     velocity_png: bytes | None = None
@@ -712,7 +867,7 @@ def _render_pdf_sync(payload: PDFReportRequest) -> bytes:
         rmse_ms=rmse_ms,
         r_squared=r_squared,
         layers=tuple(layers_pdf),
-        tbdy_report=payload.tbdy_report,
+        tbdy_report=verified_tbdy,
         xai_summary=payload.xai_summary,
         warnings=tuple(warnings_list),
         seismogram_png=seismogram_png,
@@ -722,9 +877,13 @@ def _render_pdf_sync(payload: PDFReportRequest) -> bytes:
 
 
 @router.post("/api/v1/report/pdf", tags=["standards"])
-async def generate_pdf_report_endpoint(payload: PDFReportRequest) -> Response:
+async def generate_pdf_report_endpoint(
+    payload: PDFReportRequest,
+    request: Request,
+) -> Response:
     """Produce a printable 1-2 page bilingual engineering PDF report (`application/pdf`)."""
-    pdf_bytes = await run_in_threadpool(_render_pdf_sync, payload)
+    settings = cast(Settings, request.app.state.settings)
+    pdf_bytes = await run_in_threadpool(_render_pdf_sync, payload, settings)
     safe_site = re.sub(r"[^A-Za-z0-9_.-]+", "_", payload.site_id).strip("_") or "SITE"
     filename = f"stratascan_{safe_site}_report.pdf"
     return Response(

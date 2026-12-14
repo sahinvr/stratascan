@@ -36,7 +36,7 @@ class HealthResponse(BaseModel):
     version: str
     environment: str
     model_loaded: bool
-    model_path: str
+    model_name: str | None = None
 
 
 class FilterParams(BaseModel):
@@ -333,4 +333,5 @@ class PDFReportRequest(BaseModel):
     xai_summary: str = ""
     model: ModelResponse | None = None
     tbdy_report: TBDY2018Report | None = None
+    special_conditions: SiteSpecialConditions = Field(default_factory=SiteSpecialConditions)
     seismogram_png_b64: str | None = None

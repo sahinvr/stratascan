@@ -26,11 +26,13 @@ from stratascan.picking.features import (
     preprocess_dual_phase,
 )
 from stratascan.picking.ml_picker import (
+    DEFAULT_MODEL_FILENAME,
     DEFAULT_MODEL_PATH,
     MAX_MODEL_SIZE_BYTES,
     LightGBMFirstBreakPicker,
     MLPickerConfig,
     TrainingConfig,
+    resolve_model_path,
 )
 from stratascan.picking.physics_filter import (
     PhysicsFilterConfig,
@@ -285,3 +287,31 @@ def test_hybrid_ensemble_resists_loud_ground_roll_and_early_near_offset() -> Non
     assert float(np.median(err_ms)) <= 2.0
     # Even the early <10 ms near-offset channel must be picked accurately
     assert float(abs(res.pick_times_s[0] - syn.first_breaks_s[0]) * 1000.0) <= 3.0
+
+
+def test_resolve_model_path_priority_and_relative_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Model path resolver must honor explicit -> models_dir -> cwd/repo -> package asset."""
+    import json
+
+    explicit = tmp_path / "custom.txt"
+    explicit.write_text("dummy", encoding="utf-8")
+    assert resolve_model_path(explicit_path=explicit) == explicit
+
+    models_dir = tmp_path / "custom_models"
+    models_dir.mkdir()
+    dir_model = models_dir / DEFAULT_MODEL_FILENAME
+    dir_model.write_text("dummy2", encoding="utf-8")
+    assert resolve_model_path(models_dir=models_dir) == dir_model
+
+    # Default call outside repo CWD still finds bundled repo/package model
+    monkeypatch.chdir(tmp_path)
+    resolved = resolve_model_path()
+    assert resolved.is_file()
+    assert resolved.name == DEFAULT_MODEL_FILENAME
+
+    # Shipped metadata JSON must not leak absolute host paths
+    meta = json.loads(DEFAULT_MODEL_PATH.with_suffix(".meta.json").read_text(encoding="utf-8"))
+    assert meta["model_path"] == DEFAULT_MODEL_FILENAME
+    assert "/" not in meta["model_path"] and "\\" not in meta["model_path"]

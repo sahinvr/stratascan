@@ -25,16 +25,20 @@ class Settings(BaseSettings):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     log_format: Literal["console", "json"] = "console"
 
-    data_dir: Path = Field(default=Path("data"))
     sample_data_dir: Path = Field(default=Path("data/sample"))
-    synthetic_data_dir: Path = Field(default=Path("data/synthetic"))
     models_dir: Path = Field(default=Path("models"))
 
     max_upload_mb: int = Field(default=25, ge=1, le=500)
-    default_sampling_rate_hz: float = Field(default=2000.0, gt=0.0)
+    max_pdf_image_mb: float = Field(default=5.0, gt=0.0, le=25.0)
 
-    api_host: str = Field(default="127.0.0.1")
-    api_port: int = Field(default=8000, ge=1, le=65535)
+    cors_origins: list[str] = Field(
+        default_factory=lambda: [
+            "http://localhost:8501",
+            "http://127.0.0.1:8501",
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+        ]
+    )
 
 
 @lru_cache(maxsize=1)

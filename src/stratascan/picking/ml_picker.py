@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass
+from importlib import resources
 from pathlib import Path
 
 import lightgbm as lgb
@@ -33,10 +34,51 @@ from stratascan.preprocessing.filters import PreprocessedGather, PreprocessingCo
 
 logger = get_logger(__name__)
 
+DEFAULT_MODEL_FILENAME = "first_break_lgbm.txt"
 DEFAULT_MODEL_PATH = (
-    Path(__file__).resolve().parents[3] / "models" / "first_break_lgbm.txt"
+    Path(__file__).resolve().parents[3] / "models" / DEFAULT_MODEL_FILENAME
 )
 MAX_MODEL_SIZE_BYTES = 5 * 1024 * 1024
+
+
+def resolve_model_path(
+    explicit_path: Path | None = None,
+    models_dir: Path | None = None,
+) -> Path:
+    """Resolve LightGBM model path across explicit, configured, repo, and wheel-asset locations.
+
+    Priority order:
+    1. `explicit_path` (when provided)
+    2. `models_dir / "first_break_lgbm.txt"` (when `models_dir` is given and file exists)
+    3. `Path.cwd() / "models" / "first_break_lgbm.txt"` and repo `DEFAULT_MODEL_PATH`
+    4. Wheel-bundled `stratascan.assets` resource (`importlib.resources`)
+    5. Fallback path (`models_dir / filename` if given, else `DEFAULT_MODEL_PATH`)
+    """
+    if explicit_path is not None:
+        return Path(explicit_path)
+
+    if models_dir is not None:
+        candidate = Path(models_dir) / DEFAULT_MODEL_FILENAME
+        if candidate.is_file():
+            return candidate
+
+    for candidate in (
+        Path.cwd() / "models" / DEFAULT_MODEL_FILENAME,
+        DEFAULT_MODEL_PATH,
+    ):
+        if candidate.is_file():
+            return candidate
+
+    try:
+        asset = resources.files("stratascan.assets").joinpath(DEFAULT_MODEL_FILENAME)
+        if asset.is_file():
+            return Path(str(asset))
+    except (ModuleNotFoundError, FileNotFoundError, TypeError):
+        pass
+
+    if models_dir is not None:
+        return Path(models_dir) / DEFAULT_MODEL_FILENAME
+    return DEFAULT_MODEL_PATH
 
 # Reserved benchmark seed range to guard against accidental train/test leakage
 RESERVED_BENCHMARK_SEEDS: frozenset[int] = frozenset({42})
@@ -46,7 +88,7 @@ RESERVED_BENCHMARK_SEEDS: frozenset[int] = frozenset({42})
 class MLPickerConfig:
     """Inference configuration for the LightGBM first-break picker."""
 
-    model_path: Path = DEFAULT_MODEL_PATH
+    model_path: Path | None = None
     smooth_sigma_samples: float = 1.0
     min_pick_time_s: float = 0.0025
     onset_prob_threshold: float = 0.40
@@ -432,8 +474,8 @@ def train_lightgbm_picker(config: TrainingConfig | None = None) -> TrainingSumma
 
     meta_path = model_path.with_suffix(".meta.json")
     summary = TrainingSummary(
-        model_path=str(model_path),
-        meta_path=str(meta_path),
+        model_path=model_path.name,
+        meta_path=meta_path.name,
         model_size_bytes=model_size_bytes,
         train_seed=cfg.train_seed,
         val_seed=cfg.val_seed,
@@ -462,7 +504,8 @@ class LightGBMFirstBreakPicker:
 
     def __init__(self, config: MLPickerConfig | None = None) -> None:
         self.config = config if config is not None else MLPickerConfig()
-        model_path = Path(self.config.model_path)
+        model_path = resolve_model_path(explicit_path=self.config.model_path)
+        self.model_path = model_path
         if not model_path.exists():
             raise FileNotFoundError(
                 f"LightGBM model artifact not found at '{model_path}'. "
