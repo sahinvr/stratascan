@@ -15,19 +15,9 @@ ENV PATH="/opt/venv/bin:$PATH"
 # Install dependencies first for optimal Docker layer caching across source edits
 COPY pyproject.toml ./
 RUN pip install --no-cache-dir --upgrade pip hatchling \
-    && python - <<'PY' > /tmp/requirements.txt
-import tomllib
-
-with open("pyproject.toml", "rb") as f:
-    data = tomllib.load(f)
-
-deps = list(data["project"]["dependencies"])
-opt = data["project"].get("optional-dependencies", {})
-for extra in ("ml", "api", "viz", "ui"):
-    deps.extend(opt.get(extra, []))
-print("\n".join(deps))
-PY
-RUN pip install --no-cache-dir -r /tmp/requirements.txt && rm -f /tmp/requirements.txt
+    && python -c 'import tomllib; d = tomllib.load(open("pyproject.toml", "rb")); deps = list(d["project"]["dependencies"]); opt = d["project"].get("optional-dependencies", {}); [deps.extend(opt.get(k, [])) for k in ("ml", "api", "viz", "ui")]; open("/tmp/requirements.txt", "w").write("\n".join(dict.fromkeys(deps)) + "\n")' \
+    && pip install --no-cache-dir -r /tmp/requirements.txt \
+    && rm -f /tmp/requirements.txt
 
 COPY README.md LICENSE ./
 COPY src/ ./src/

@@ -68,21 +68,25 @@ jobs:
               assert any(n.endswith(required) for n in names), f"Missing {required} in wheel"
           print(f"Verified all required model and sample assets in {wheels[0]}")
           PY
-          WHEEL_PATH=$(ls dist/*.whl | head -n 1)
+          WHEEL_PATH="$(pwd)/$(ls dist/*.whl | head -n 1)"
           python -m venv /tmp/venv-core
           /tmp/venv-core/bin/pip install --no-cache-dir "${WHEEL_PATH}"
-          /tmp/venv-core/bin/python -c "import sys; import stratascan.picking.sta_lta; assert 'lightgbm' not in sys.modules"
+          (cd /tmp && /tmp/venv-core/bin/python -c "import sys; import stratascan.picking.sta_lta; assert 'lightgbm' not in sys.modules")
           python -m venv /tmp/venv-full
           /tmp/venv-full/bin/pip install --no-cache-dir "${WHEEL_PATH}[ml,api,viz,ui]"
-          /tmp/venv-full/bin/python - <<'PY'
+          (cd /tmp && /tmp/venv-full/bin/python - <<'PY'
           from stratascan.api.routes import resolve_sample_path
           from stratascan.picking.ml_picker import resolve_model_path
-          assert resolve_model_path(wave_type="P").exists()
-          assert resolve_model_path(wave_type="SH").exists()
-          assert resolve_sample_path("sample_refraction_24ch.sgy").exists()
-          assert resolve_sample_path("refrapy_ex2_shot10.dat").exists()
-          print("Clean-venv wheel install and lazy asset resolution verified.")
+          p_model = resolve_model_path(wave_type="P")
+          sh_model = resolve_model_path(wave_type="SH")
+          segy = resolve_sample_path("sample_refraction_24ch.sgy")
+          shot10 = resolve_sample_path("refrapy_ex2_shot10.dat")
+          for asset in (p_model, sh_model, segy, shot10):
+              assert asset.exists(), f"Missing {asset}"
+              assert "site-packages" in str(asset), f"Not isolated to wheel site-packages: {asset}"
+          print("Clean-venv wheel install and isolated asset resolution verified.")
           PY
+          )
 
   docker-smoke:
     needs: quality-and-tests
@@ -141,8 +145,9 @@ jobs:
           with urllib.request.urlopen(req, timeout=15) as resp:
               assert resp.status == 200
               result = json.loads(resp.read().decode("utf-8"))
-              assert result["n_picked"] > 0
-              print("POST /api/v1/pick:", result["n_picked"], "traces picked")
+              n_picked = sum(1 for p in result["picks"] if p.get("final_pick_ms") is not None)
+              assert n_picked > 0, f"Expected picked traces, got keys={list(result.keys())}"
+              print("POST /api/v1/pick:", n_picked, "traces picked")
 
           pdf_payload = json.dumps({
               "model_response": {
