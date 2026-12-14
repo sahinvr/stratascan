@@ -314,3 +314,23 @@ class ReportResponse(BaseModel):
 
     report: TBDY2018Report
     markdown_summary: str
+
+
+class PDFReportRequest(BaseModel):
+    """Request contract for `POST /api/v1/report/pdf` (printable 1-2 page engineering PDF)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    site_id: str = "SITE-01"
+    source_name: str = "seismic_gather"
+    wave_type: WaveType = "P"
+    lang: Literal["en", "tr"] = "en"
+    n_traces: int = Field(default=0, ge=0)
+    n_picked: int = Field(default=0, ge=0)
+    dead_channels: list[int] = Field(default_factory=list)
+    muted_channels: list[int] = Field(default_factory=list)
+    manual_overrides_count: int = Field(default=0, ge=0)
+    xai_summary: str = ""
+    model: ModelResponse | None = None
+    tbdy_report: TBDY2018Report | None = None
+    seismogram_png_b64: str | None = None

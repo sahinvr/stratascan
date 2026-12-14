@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
+import re
 import tempfile
 from pathlib import Path
 from typing import cast
 
 import numpy as np
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
@@ -20,6 +23,7 @@ from stratascan.api.schemas import (
     ModelLayerSchema,
     ModelRequest,
     ModelResponse,
+    PDFReportRequest,
     PickRequest,
     PickResponse,
     ReportRequest,
@@ -56,6 +60,12 @@ from stratascan.picking.features import preprocess_dual_phase
 from stratascan.picking.ml_picker import DEFAULT_MODEL_PATH, LightGBMFirstBreakPicker
 from stratascan.preprocessing.filters import PreprocessingConfig
 from stratascan.standards.tbdy2018 import TBDY2018Report, build_tbdy2018_report
+from stratascan.viz.pdf_report import (
+    PDFReportInput,
+    PDFReportLayer,
+    build_engineering_pdf_report,
+)
+from stratascan.viz.seismic_plots import export_velocity_model_png
 from stratascan.viz.spectral import compute_average_fft_spectrum, compute_trace_spectrogram
 
 router = APIRouter()
@@ -635,4 +645,90 @@ async def generate_tbdy2018_report_endpoint(payload: ReportRequest) -> ReportRes
     return ReportResponse(
         report=report,
         markdown_summary=_render_markdown_report(report),
+    )
+
+
+def _render_pdf_sync(payload: PDFReportRequest) -> bytes:
+    """Build velocity figure (when model is present) and render printable PDF bytes."""
+    seismogram_png: bytes | None = None
+    if payload.seismogram_png_b64:
+        try:
+            seismogram_png = base64.b64decode(payload.seismogram_png_b64, validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise ValueError(f"Invalid base64 seismogram PNG payload: {exc}") from exc
+
+    layers_pdf: list[PDFReportLayer] = []
+    velocity_png: bytes | None = None
+    rmse_ms: float | None = None
+    r_squared: float | None = None
+    warnings_list: list[str] = []
+
+    if payload.model is not None:
+        m = payload.model
+        rmse_ms = m.rmse_ms
+        r_squared = m.r_squared
+        warnings_list.extend(m.warnings)
+        for ly in m.layers:
+            layers_pdf.append(
+                PDFReportLayer(
+                    layer_index=ly.layer_index,
+                    top_depth_m=ly.top_depth_m,
+                    bottom_depth_m=ly.bottom_depth_m,
+                    thickness_m=ly.thickness_m,
+                    velocity_m_s=ly.velocity_m_s,
+                    wave_type=ly.wave_type,
+                    vs_m_s=ly.vs_m_s,
+                    is_measured_vs=ly.is_measured_vs,
+                    is_empirical_estimate=ly.is_empirical_estimate,
+                )
+            )
+        if m.offsets_m and m.observed_times_ms and m.predicted_times_ms and m.layers:
+            layer_dicts: tuple[dict[str, float | int | str | bool | None], ...] = tuple(
+                ly.model_dump() for ly in m.layers
+            )
+            vs30_val = m.vs30.vs30_m_s if m.vs30 is not None else None
+            velocity_png = export_velocity_model_png(
+                offsets_m=np.asarray(m.offsets_m, dtype=np.float64),
+                observed_times_ms=np.asarray(m.observed_times_ms, dtype=np.float64),
+                predicted_times_ms=np.asarray(m.predicted_times_ms, dtype=np.float64),
+                layers=layer_dicts,
+                wave_type=m.wave_type,
+                crossover_distances_m=tuple(m.crossover_distances_m),
+                rmse_ms=m.rmse_ms,
+                r_squared=m.r_squared,
+                vs30_m_s=vs30_val,
+            )
+
+    pdf_input = PDFReportInput(
+        site_id=payload.site_id,
+        source_name=payload.source_name,
+        wave_type=payload.wave_type,
+        lang=payload.lang,
+        n_traces=payload.n_traces,
+        n_picked=payload.n_picked,
+        dead_channels=tuple(payload.dead_channels),
+        muted_channels=tuple(payload.muted_channels),
+        manual_overrides_count=payload.manual_overrides_count,
+        rmse_ms=rmse_ms,
+        r_squared=r_squared,
+        layers=tuple(layers_pdf),
+        tbdy_report=payload.tbdy_report,
+        xai_summary=payload.xai_summary,
+        warnings=tuple(warnings_list),
+        seismogram_png=seismogram_png,
+        velocity_png=velocity_png,
+    )
+    return build_engineering_pdf_report(pdf_input)
+
+
+@router.post("/api/v1/report/pdf", tags=["standards"])
+async def generate_pdf_report_endpoint(payload: PDFReportRequest) -> Response:
+    """Produce a printable 1-2 page bilingual engineering PDF report (`application/pdf`)."""
+    pdf_bytes = await run_in_threadpool(_render_pdf_sync, payload)
+    safe_site = re.sub(r"[^A-Za-z0-9_.-]+", "_", payload.site_id).strip("_") or "SITE"
+    filename = f"stratascan_{safe_site}_report.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )

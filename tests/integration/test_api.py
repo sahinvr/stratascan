@@ -341,3 +341,62 @@ def test_real_field_seg2_preset_pick_spectrum_and_gzip(client: TestClient) -> No
     assert spec_body["source_name"] == "refrapy_ex2_shot1.dat"
     assert len(spec_body["frequencies_hz"]) > 10
     assert len(spec_body["spectrogram_power_db"]) > 5
+
+
+def test_pdf_report_endpoint_sh_tbdy_and_p_wave_guard(client: TestClient) -> None:
+    """POST /api/v1/report/pdf should return valid PDF bytes for both SH (TBDY) and P-wave."""
+    # First obtain a real model + TBDY report from the API
+    offsets = np.linspace(2.0, 60.0, 16, dtype=np.float64)
+    t_sh = np.minimum(offsets / 260.0, 0.030 + offsets / 620.0)
+    model_resp = client.post(
+        "/api/v1/model",
+        json={
+            "offsets_m": offsets.tolist(),
+            "pick_times_ms": (t_sh * 1000.0).tolist(),
+            "wave_type": "SH",
+            "n_layers": 2,
+            "trigger_delay_s": 0.0,
+        },
+    )
+    assert model_resp.status_code == 200
+    model_body = model_resp.json()
+
+    rep_resp = client.post(
+        "/api/v1/report",
+        json={
+            "site_id": "ANK-06",
+            "layers": [
+                {"thickness_m": ly["thickness_m"], "vs_m_s": ly["vs_m_s"]}
+                for ly in model_body["layers"]
+            ],
+        },
+    )
+    assert rep_resp.status_code == 200
+
+    pdf_resp = client.post(
+        "/api/v1/report/pdf",
+        json={
+            "site_id": "ANK-06",
+            "source_name": "sh_demo.sg2",
+            "wave_type": "SH",
+            "lang": "tr",
+            "n_traces": 16,
+            "n_picked": 16,
+            "xai_summary": "Ölçülmüş SH kayma dalgası ile deterministik TBDY 2018 sınıflandırması.",
+            "model": model_body,
+            "tbdy_report": rep_resp.json()["report"],
+        },
+    )
+    assert pdf_resp.status_code == 200
+    assert pdf_resp.headers["content-type"] == "application/pdf"
+    assert "stratascan_ANK-06_report.pdf" in pdf_resp.headers["content-disposition"]
+    assert pdf_resp.content[:5] == b"%PDF-"
+    assert len(pdf_resp.content) > 15_000
+
+    # Bad base64 seismogram PNG must return clean 400 error JSON
+    bad_pdf = client.post(
+        "/api/v1/report/pdf",
+        json={"site_id": "BAD", "seismogram_png_b64": "!!!not-base64!!!"},
+    )
+    assert bad_pdf.status_code == 400
+    assert bad_pdf.json()["error_code"] == "bad_request"

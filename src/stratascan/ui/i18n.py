@@ -95,12 +95,13 @@ TRANSLATIONS: dict[Language, dict[str, str]] = {
         "export_title": "Download Engineering Deliverables",
         "dl_json": "Download TBDY 2018 JSON",
         "dl_md": "Download Markdown Report",
+        "dl_pdf": "Download PDF Report",
         "dl_png": "Download 300 DPI PNG",
         "dl_csv": "Download CSV Pick Table",
         "no_report_p_wave": (
             "TBDY 2018 JSON/Markdown report requires measured `Vs30` (SH-Wave preset) or an "
-            "explicitly enabled empirical `Vp -> Vs` estimate in Tab 3. PNG and CSV exports "
-            "are available immediately below."
+            "explicitly enabled empirical `Vp -> Vs` estimate in Tab 3. Printable P-wave PDF, "
+            "300 DPI PNG, and CSV exports are available immediately above."
         ),
         "md_preview": "Markdown Report Preview",
         "csv_preview": "CSV Pick Table Preview",
@@ -197,12 +198,13 @@ TRANSLATIONS: dict[Language, dict[str, str]] = {
         "export_title": "Mühendislik Çıktılarını İndir",
         "dl_json": "TBDY 2018 JSON İndir",
         "dl_md": "Markdown Rapor İndir",
+        "dl_pdf": "PDF Rapor İndir",
         "dl_png": "300 DPI PNG İndir",
         "dl_csv": "CSV Pick Tablosu İndir",
         "no_report_p_wave": (
             "TBDY 2018 JSON/Markdown raporu için ölçülmüş `Vs30` (SH Kayma Dalgası) veya "
-            "Sekme 3'te açık onaylı ampirik `Vp -> Vs` tahmini gerekir. PNG ve CSV çıktıları "
-            "aşağıdan hemen indirilebilir."
+            "Sekme 3'te açık onaylı ampirik `Vp -> Vs` tahmini gerekir. Baskıya hazır P-dalgası "
+            "PDF, 300 DPI PNG ve CSV çıktıları yukarıdan hemen indirilebilir."
         ),
         "md_preview": "Markdown Rapor Önizleme",
         "csv_preview": "CSV Pick Tablosu Önizleme",

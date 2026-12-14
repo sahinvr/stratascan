@@ -801,3 +801,131 @@ def export_gather_png(
         out.write_bytes(png_bytes)
 
     return png_bytes
+
+
+def export_velocity_model_png(
+    offsets_m: NDArray[np.float64],
+    observed_times_ms: NDArray[np.float64],
+    predicted_times_ms: NDArray[np.float64],
+    layers: tuple[dict[str, float | int | str | bool | None], ...],
+    *,
+    wave_type: str = "P",
+    crossover_distances_m: tuple[float, ...] = (),
+    rmse_ms: float = 0.0,
+    r_squared: float = 1.0,
+    vs30_m_s: float | None = None,
+    dpi: int = 250,
+    figsize: tuple[float, float] = (10.5, 4.2),
+) -> bytes:
+    """Export a 2-panel t-x traveltime + 2D subsurface velocity-depth PNG via Matplotlib Agg."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    from matplotlib.patches import Rectangle
+
+    vel_label = "Vs" if wave_type == "SH" else "Vp"
+    fig = Figure(figsize=figsize, dpi=dpi)
+    FigureCanvasAgg(fig)
+    ax1, ax2 = fig.subplots(1, 2)
+
+    # Left: t-x traveltime inversion
+    x = np.asarray(offsets_m, dtype=np.float64)
+    t_obs = np.asarray(observed_times_ms, dtype=np.float64)
+    t_pred = np.asarray(predicted_times_ms, dtype=np.float64)
+    order = np.argsort(x)
+    ax1.scatter(x, t_obs, c="#2563eb", edgecolors="#ffffff", s=34, zorder=4, label="Observed Picks")
+    ax1.plot(
+        x[order],
+        t_pred[order],
+        color="#0f172a",
+        linewidth=2.0,
+        zorder=3,
+        label="Fitted Model",
+    )
+    for idx, x_co in enumerate(crossover_distances_m):
+        ax1.axvline(x_co, color="#64748b", linestyle=":", linewidth=1.2)
+        ax1.text(
+            x_co,
+            float(np.min(t_obs)) if t_obs.size else 0.0,
+            f" Xc{idx + 1}={x_co:.1f}m",
+            fontsize=7.5,
+            color="#475569",
+            verticalalignment="bottom",
+        )
+    ax1.set_title(
+        f"t-x Inversion (RMSE={rmse_ms:.2f} ms, R²={r_squared:.4f})",
+        fontsize=10,
+        fontweight="bold",
+    )
+    ax1.set_xlabel("Offset (m)", fontsize=9)
+    ax1.set_ylabel("Arrival Time (ms)", fontsize=9)
+    ax1.grid(True, linestyle=":", alpha=0.4)
+    ax1.legend(loc="lower right", fontsize=8, framealpha=0.9)
+
+    # Right: 2D layered subsurface cross-section (depth increasing downward)
+    resolved_depth = 0.0
+    for ly in layers:
+        bot = ly.get("bottom_depth_m")
+        if isinstance(bot, (int, float)):
+            resolved_depth = max(resolved_depth, float(bot))
+    max_depth = max(34.0, resolved_depth + 6.0)
+    x_min = float(np.min(x)) if x.size else 0.0
+    x_max = float(np.max(x)) if x.size else 50.0
+    if x_max <= x_min:
+        x_max = x_min + 20.0
+
+    fill_colors = ("#bfdbfe", "#a7f3d0", "#fde68a", "#ddd6fe")
+    for idx, ly in enumerate(layers):
+        z_top = float(ly.get("top_depth_m") or 0.0)
+        raw_bot = ly.get("bottom_depth_m")
+        z_bot = float(raw_bot) if isinstance(raw_bot, (int, float)) else max_depth
+        vel = float(ly.get("velocity_m_s") or 0.0)
+        rect = Rectangle(
+            (x_min, z_top),
+            x_max - x_min,
+            max(z_bot - z_top, 0.5),
+            facecolor=fill_colors[idx % len(fill_colors)],
+            edgecolor="#334155",
+            linewidth=0.8,
+            alpha=0.75,
+        )
+        ax2.add_patch(rect)
+        thk = ly.get("thickness_m")
+        thk_str = f"h={float(thk):.1f} m" if isinstance(thk, (int, float)) else "half-space"
+        ax2.text(
+            0.5 * (x_min + x_max),
+            0.5 * (z_top + z_bot),
+            f"L{idx + 1}: {vel_label}={vel:.0f} m/s ({thk_str})",
+            ha="center",
+            va="center",
+            fontsize=8.5,
+            fontweight="bold",
+            color="#0f172a",
+        )
+
+    ax2.axhline(30.0, color="#dc2626", linestyle="--", linewidth=1.4)
+    vs_tag = f"Vs30 = {vs30_m_s:.1f} m/s" if vs30_m_s is not None else "30 m Vs30 Ref"
+    ax2.text(
+        x_max,
+        29.2,
+        f"{vs_tag} ",
+        ha="right",
+        va="bottom",
+        fontsize=8,
+        fontweight="bold",
+        color="#b91c1c",
+    )
+    ax2.set_xlim(x_min, x_max)
+    ax2.set_ylim(max_depth, 0.0)  # Depth increases downward
+    ax2.set_title(
+        f"2D Subsurface {vel_label} Velocity-Depth Profile",
+        fontsize=10,
+        fontweight="bold",
+    )
+    ax2.set_xlabel("Spread Distance (m)", fontsize=9)
+    ax2.set_ylabel("Depth (m)", fontsize=9)
+    ax2.grid(True, linestyle=":", alpha=0.35)
+
+    fig.tight_layout()
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=dpi)
+    return buf.getvalue()

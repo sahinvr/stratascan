@@ -143,3 +143,16 @@ class StrataScanAPIClient:
             raise APIConnectionError(
                 f"Cannot reach StrataScan API at {self.base_url}: {exc}"
             ) from exc
+
+    def report_pdf(self, payload: dict[str, Any]) -> bytes:
+        """Call `POST /api/v1/report/pdf` and return raw printable PDF bytes."""
+        try:
+            with self._make_client() as client:
+                resp = client.post("/api/v1/report/pdf", json=payload)
+            if resp.status_code >= 400:
+                self._handle_response(resp)
+            return bytes(resp.content)
+        except httpx.RequestError as exc:
+            raise APIConnectionError(
+                f"Cannot reach StrataScan API at {self.base_url}: {exc}"
+            ) from exc

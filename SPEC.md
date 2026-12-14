@@ -119,10 +119,11 @@ stratascan/
   - `POST /api/v1/spectrum`: Returns raw vs. processed average FFT power spectra and single-trace STFT spectrogram arrays.
   - `POST /api/v1/model`: Fits 1–3 layer refraction velocity-depth model and computes $V_{s30}$ (enforcing `P` vs. `SH` integrity).
   - `POST /api/v1/report`: Produces deterministic TBDY 2018 JSON (`TBDY2018Report`) and Markdown summary report.
-  - Centralized JSON error schema (`400`, `422`, `500`) and `structlog` request telemetry (`X-Request-ID`).
+  - `POST /api/v1/report/pdf`: Produces a printable 1–2 page bilingual (EN/TR) geotechnical & seismic PDF engineering report (`application/pdf`) via pure-Python `fpdf2` + bundled `DejaVuSans` Unicode typography.
+  - Centralized JSON error schema (`400`, `422`, `500`), `GZipMiddleware` compression, non-blocking `run_in_threadpool` compute, and `structlog` request telemetry (`X-Request-ID`).
 - **Seismic Visualization (`src/stratascan/viz/`):**
   - Standard geophysical orientation: **`t = 0` at top**, time increasing downward; depth increasing downward.
-  - Interactive Plotly modes (Wiggle + Variable Area, p98-clipped Bipolar Seismic Density, Hybrid, confidence-coded pick overlays, single-trace XAI panel, $t$–$x$ + 2D velocity-depth cross-section with 30 m $V_{s30}$ reference line) plus headless 300 DPI Matplotlib PNG export.
+  - Interactive Plotly modes (Wiggle + Variable Area, p98-clipped Bipolar Seismic Density, Hybrid, confidence-coded pick overlays, single-trace XAI panel, $t$–$x$ + 2D velocity-depth cross-section with 30 m $V_{s30}$ reference line), headless 300 DPI Matplotlib PNG export, and printable bilingual engineering PDF export (`pdf_report.py`).
 - **Docker & CI Requirements (Phase 6):**
   - Lightweight Linux container (`python:3.11-slim`, target image `< 500 MB`) MUST install **`libgomp1`** (`apt-get install -y --no-install-recommends libgomp1`) so LightGBM's OpenMP runtime loads cleanly on Linux.
   - GitHub Actions CI runs `ruff check .`, `mypy src/`, and `pytest` on every push and pull request.

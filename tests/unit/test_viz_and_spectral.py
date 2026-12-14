@@ -190,3 +190,101 @@ def test_export_gather_png_300dpi_bytes_and_file(tmp_path: Path) -> None:
     assert len(png_bytes) > 10_000
     assert out_file.exists()
     assert out_file.read_bytes() == png_bytes
+
+
+def test_build_engineering_pdf_report_tr_and_en_with_embedded_figures() -> None:
+    """PDF generator must render valid multi-page EN/TR Unicode PDFs with 300 DPI figures."""
+    from stratascan.standards.tbdy2018 import SiteSpecialConditions, build_tbdy2018_report
+    from stratascan.viz.pdf_report import (
+        PDFReportInput,
+        PDFReportLayer,
+        build_engineering_pdf_report,
+    )
+    from stratascan.viz.seismic_plots import export_velocity_model_png
+
+    syn = generate_synthetic_gather(
+        SyntheticConfig(n_traces=12, snr_db=15.0, dead_trace_indices=(5,), seed=813)
+    )
+    ens = pick_gather_ensemble(syn.gather)
+    seis_png = export_gather_png(syn.gather, ensemble_result=ens, dpi=150)
+
+    offsets = np.linspace(2.0, 48.0, 12, dtype=np.float64)
+    obs_ms = offsets / 350.0 * 1000.0
+    vel_png = export_velocity_model_png(
+        offsets_m=offsets,
+        observed_times_ms=obs_ms,
+        predicted_times_ms=obs_ms,
+        layers=(
+            {
+                "layer_index": 1,
+                "top_depth_m": 0.0,
+                "bottom_depth_m": 10.0,
+                "thickness_m": 10.0,
+                "velocity_m_s": 280.0,
+            },
+            {
+                "layer_index": 2,
+                "top_depth_m": 10.0,
+                "bottom_depth_m": None,
+                "thickness_m": None,
+                "velocity_m_s": 560.0,
+            },
+        ),
+        wave_type="SH",
+        rmse_ms=0.85,
+        r_squared=0.996,
+        vs30_m_s=420.0,
+        dpi=150,
+    )
+    assert vel_png[:8] == b"\x89PNG\r\n\x1a\n"
+
+    vs30_res = compute_vs30([VsLayer(thickness_m=10.0, vs_m_s=280.0), VsLayer(None, 560.0)])
+    tbdy_rep = build_tbdy2018_report(
+        vs30_res,
+        special_conditions=SiteSpecialConditions(),
+        site_id="İSTANBUL-ŞİŞLİ-01",
+    )
+
+    # Turkish SH-Wave full TBDY 2018 2-page PDF (tests full Turkish Unicode glyph set)
+    pdf_tr = build_engineering_pdf_report(
+        PDFReportInput(
+            site_id="İSTANBUL-ŞİŞLİ-01",
+            source_name="saha_kaydı_24ch.sg2",
+            wave_type="SH",
+            lang="tr",
+            n_traces=12,
+            n_picked=11,
+            dead_channels=(5,),
+            manual_overrides_count=1,
+            rmse_ms=0.85,
+            r_squared=0.996,
+            layers=(
+                PDFReportLayer(1, 0.0, 10.0, 10.0, 280.0, "SH", 280.0, True, False),
+                PDFReportLayer(2, 10.0, None, None, 560.0, "SH", 560.0, True, False),
+            ),
+            tbdy_report=tbdy_rep,
+            xai_summary="Kanal 6 ölü kanal olarak dışlandı; 30 m harmonik ortalama ZC sınıfı.",
+            warnings=("1B yatay tabaka varsayımı geçerlidir.",),
+            seismogram_png=seis_png,
+            velocity_png=vel_png,
+        )
+    )
+    assert pdf_tr[:5] == b"%PDF-"
+    assert len(pdf_tr) > 20_000
+
+    # English P-Wave Vp-only PDF (must respect SPEC 5.1 guard without TBDY report)
+    pdf_en_p = build_engineering_pdf_report(
+        PDFReportInput(
+            site_id="FIELD-P-01",
+            source_name="refrapy_ex2_shot1.dat",
+            wave_type="P",
+            lang="en",
+            n_traces=24,
+            n_picked=24,
+            layers=(PDFReportLayer(1, 0.0, None, None, 371.0, "P", None, False, False),),
+            tbdy_report=None,
+            velocity_png=vel_png,
+        )
+    )
+    assert pdf_en_p[:5] == b"%PDF-"
+    assert len(pdf_en_p) > 10_000

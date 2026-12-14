@@ -8,6 +8,7 @@ Launch:
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 from typing import Any, Literal, cast
@@ -338,6 +339,7 @@ def _init_session_state() -> None:
         "pick_cache": {},
         "spectrum_cache": {},
         "baseline_cache": {},
+        "pdf_cache": {},
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -1156,18 +1158,83 @@ def main() -> None:
             dpi=300,
         )
 
-        dl1, dl2, dl3, dl4 = st.columns(4)
+        xai_pdf_parts = [
+            build_xai_picking_summary(
+                active_pick,
+                notch_enabled=notch_freq_val is not None,
+                lang=lang,
+            )
+        ]
+        if current_report is not None:
+            xai_pdf_parts.append(build_xai_tbdy_summary(current_report["report"], lang=lang))
+        xai_pdf_text = " ".join(xai_pdf_parts)
+
+        pdf_cache_key = hashlib.sha1(
+            json.dumps(
+                [
+                    active_key,
+                    site_id_val,
+                    wave_type,
+                    lang,
+                    n_layers_choice,
+                    allow_emp_vs,
+                    emp_ratio,
+                    special_conds,
+                    disp_cfg.view_mode,
+                    disp_cfg.time_window_ms,
+                ],
+                sort_keys=True,
+                default=str,
+            ).encode("utf-8")
+        ).hexdigest()[:16]
+
+        pdf_bytes: bytes | None = None
+        try:
+            if pdf_cache_key not in st.session_state["pdf_cache"]:
+                pdf_payload: dict[str, Any] = {
+                    "site_id": site_id_val,
+                    "source_name": str(active_pick["source_name"]),
+                    "wave_type": wave_type,
+                    "lang": lang,
+                    "n_traces": n_traces,
+                    "n_picked": picked_cnt,
+                    "dead_channels": list(active_pick.get("dead_trace_indices", [])),
+                    "muted_channels": muted,
+                    "manual_overrides_count": len(overrides),
+                    "xai_summary": xai_pdf_text,
+                    "model": current_model,
+                    "tbdy_report": current_report["report"] if current_report is not None else None,
+                    "seismogram_png_b64": base64.b64encode(png_bytes).decode("ascii"),
+                }
+                st.session_state["pdf_cache"][pdf_cache_key] = client.report_pdf(pdf_payload)
+            pdf_bytes = cast(bytes, st.session_state["pdf_cache"][pdf_cache_key])
+        except (APIConnectionError, APIRequestError):
+            pdf_bytes = None
+
+        dl1, dl2, dl3, dl4, dl5 = st.columns(5)
+        if pdf_bytes is not None:
+            dl1.download_button(
+                t("dl_pdf", lang),
+                data=pdf_bytes,
+                file_name=f"stratascan_{site_id_val}_report.pdf",
+                mime="application/pdf",
+                type="primary",
+                use_container_width=True,
+            )
+        else:
+            dl1.button(t("dl_pdf", lang), disabled=True, use_container_width=True)
+
         if current_report is not None:
             json_str = json.dumps(current_report["report"], indent=2)
             md_str = str(current_report["markdown_summary"])
-            dl1.download_button(
+            dl2.download_button(
                 t("dl_json", lang),
                 data=json_str.encode("utf-8"),
                 file_name=f"stratascan_tbdy2018_{site_id_val}.json",
                 mime="application/json",
                 use_container_width=True,
             )
-            dl2.download_button(
+            dl3.download_button(
                 t("dl_md", lang),
                 data=md_str.encode("utf-8"),
                 file_name=f"stratascan_tbdy2018_{site_id_val}.md",
@@ -1175,17 +1242,17 @@ def main() -> None:
                 use_container_width=True,
             )
         else:
-            dl1.button(t("dl_json", lang), disabled=True, use_container_width=True)
-            dl2.button(t("dl_md", lang), disabled=True, use_container_width=True)
+            dl2.button(t("dl_json", lang), disabled=True, use_container_width=True)
+            dl3.button(t("dl_md", lang), disabled=True, use_container_width=True)
 
-        dl3.download_button(
+        dl4.download_button(
             t("dl_png", lang),
             data=png_bytes,
             file_name=f"stratascan_seismogram_300dpi_{active_pick['source_name']}.png",
             mime="image/png",
             use_container_width=True,
         )
-        dl4.download_button(
+        dl5.download_button(
             t("dl_csv", lang),
             data=csv_text.encode("utf-8"),
             file_name=f"stratascan_picks_{active_pick['source_name']}.csv",
