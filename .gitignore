@@ -1,0 +1,91 @@
+# Python bytecode & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Secrets & environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+
+# Testing, linting & type-checking caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Large seismic datasets & generated artifacts
+data/synthetic/*
+!data/synthetic/.gitkeep
+data/raw/*
+*.sgy
+*.segy
+*.sg2
+*.su
+*.h5
+*.hdf5
+*.npz
+*.parquet
+
+# Allow small open-source / synthetic sample test files (<2 MB total)
+!data/sample/*.sgy
+!data/sample/*.segy
+!data/sample/*.sg2
+
+# Trained ML model binaries & checkpoints
+models/*
+!models/.gitkeep
+*.pkl
+*.joblib
+*.onnx
+*.pt
+*.pth
+*.lgb
+*.cbm
+
+# Local AI agent tooling & skill caches
+.agents/
+.hermes/
+skills-lock.json
+
+# Logs
+logs/
+*.log
