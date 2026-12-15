@@ -12,7 +12,7 @@
 
 ![StrataScan Real Field SEG-2 Workstation](docs/assets/ui_real_field_seismogram.png)
 
-> **Real-Field Synthetic-to-Field Evaluation (`refrapy_ex2_shot1.dat` & `shot10.dat`, 4000 Hz):** Trained exclusively on synthetic P & SH waveforms (zero real-field waveforms in training), StrataScan rejects loud `150–350 ms` Rayleigh ground roll cleanly. On bundled Refrapy Ex2 field shots (`44/45` healthy `.sgt` GT traces), purely causal **`AIC+Physics`** leads at **2.26 ms combined MAE** (**1.41 ms MAE / 1.97 ms RMSE** on Shot 1, recovering all 3 refractor layers `[335.7, 2002.3, 3831.7] m/s`), while **`Hybrid+Physics`** achieves **3.16 ms combined MAE** (`2.55 ms` Shot 1, `3.90 ms` Shot 10) and dominates harsh noisy / ground-roll-contaminated synthetics (**0.90–1.51 ms MAE**).
+> **Synthetic-to-Field (dev-ref) & Held-Out Shot 10 Evaluation (`refrapy_ex2_shot1.dat` & `shot10.dat`, 4000 Hz):** Trained exclusively on synthetic P & SH waveforms (zero real-field waveforms in training), StrataScan rejects loud `150–350 ms` Rayleigh ground roll cleanly. On bundled Refrapy Ex2 field shots (**45/45 healthy `.sgt` GT traces** after fixing unplugged-channel QC), Causal-Bandpass Classical **`AIC+Physics`** leads at **2.29 ms combined MAE** (**1.41 ms MAE / 1.97 ms RMSE** on Shot 1, recovering all 3 refractor layers `[335.7, 2002.3, 3831.8] m/s`), while **`Hybrid+Physics`** achieves **3.08 ms combined MAE** (`2.96 ms` Shot 1, `3.22 ms` Shot 10 recovering all 3 layers at `t0=0`) and dominates harsh noisy / ground-roll-contaminated synthetics (**0.89–1.72 ms MAE**).
 
 ---
 
@@ -22,8 +22,8 @@ Shallow seismic refraction and shear-wave (`SH`) surveys are foundational to sit
 
 | Traditional / Naive Workflow | StrataScan Approach |
 | :--- | :--- |
-| Manual first-break picking on every shot gather is slow and subjective, while classic STA/LTA & AIC pickers jump onto loud surface waves (**10.2–21.9 ms MAE** under 8–16× synthetic ground roll + coda). | **Hybrid+Physics & `+Physics` Ablations:** Combines strictly causal STA/LTA, Maeda AIC, dedicated **805 KB P + 841 KB SH** LightGBM models, and a min-slowness PAVA velocity-cone filter (**1.21 ms MAE** under ground roll + coda; **1.41–2.26 ms MAE** via `AIC+Physics` on Refrapy real field shots). |
-| Silent geophysical shortcuts (e.g., passing raw $V_p$ into $V_{s30}$) or black-box LLM summaries risk code-compliance errors on regulatory thresholds. | **Strict `P` vs. `SH` Geophysical Integrity (`SPEC 5.1`)** and **100% deterministic TBDY 2018 Table 16.1 classification** (zero LLM/RAG), paired with calibrated `[0, 1]` confidence scores and Human-in-the-Loop (HIL) trace inspection. |
+| Manual first-break picking on every shot gather is slow and subjective, while classic STA/LTA & AIC pickers jump onto loud surface waves (**10.2–21.9 ms MAE** under 8–16× synthetic ground roll + coda). | **Hybrid+Physics & `+Physics` Ablations (`picker_mode`):** Combines Causal-Bandpass Classical STA/LTA, wave-type-calibrated Maeda AIC, dedicated **836 KB P + 825 KB SH** (35-feature AIC-free) LightGBM models, and a min-slowness PAVA velocity-cone filter (**1.11 ms MAE** under ground roll + coda; **1.41–2.29 ms MAE** via `AIC+Physics` on Refrapy real field shots). |
+| Silent geophysical shortcuts (e.g., passing raw $V_p$ into $V_{s30}$) or black-box LLM summaries risk code-compliance errors on regulatory thresholds. | **Strict `P` vs. `SH` Geophysical Integrity (`SPEC 5.1`)** and **100% deterministic TBDY 2018 Table 16.1 classification** (zero LLM/RAG), paired with heuristic composite `[0, 1]` confidence scores and Human-in-the-Loop (HIL) trace inspection. |
 | Disconnected scripts with static charts and no ready-to-deliver geotechnical output. | **Decoupled FastAPI v1 + Bilingual (EN/TR) Streamlit Workstation** exporting **TBDY 2018 JSON, Markdown, Excel/SeisImager CSV, 300 DPI PNG, and 2-page printable Unicode PDF reports**. |
 
 ---
@@ -33,10 +33,10 @@ Shallow seismic refraction and shear-wave (`SH`) surveys are foundational to sit
 ```mermaid
 flowchart LR
     A["SEG-2 / SEG-Y Input<br/>(ObsPy + Pre-Trigger Trim)"] --> B["Signal Preprocessing<br/>(Quiet-Weighted 50/60 Hz Notch<br/>Dual-Phase Butterworth + QC)"]
-    B --> C["Hybrid First-Break Engine<br/>(STA/LTA + Maeda AIC<br/>+ 39-Feature LightGBM)"]
+    B --> C["Hybrid First-Break Engine<br/>(STA/LTA + Maeda AIC<br/>+ 35-Feat AIC-Free LightGBM)"]
     C --> D["Physics Spatial Filter<br/>(Velocity Cone + LOESS<br/>+ Isotonic Monotonicity)"]
-    D --> E["FastAPI v1 Backend<br/>(GZip + Threadpool<br/>+ Pydantic v2)"]
-    E --> F["1D Refraction Inversion<br/>(1–3 Layers · Strict P vs SH)<br/>+ Harmonic Vs30 & TBDY 2018"]
+    D --> E["FastAPI v1 Backend<br/>(GZip + Threadpool<br/>+ Pydantic v2 Strict)"]
+    E --> F["1D Refraction Inversion<br/>(1–3 Layers · Slope-Intercept<br/>+ 1D Delay Diag · Harmonic Vs30)"]
     E --> G["Streamlit Workstation (EN/TR)<br/>(24ch QC Ribbon · Click-to-Inspect<br/>HIL Delta · XAI Diagnostics)"]
     F --> H["Engineering Deliverables<br/>(2-Page PDF · 300 DPI PNG<br/>JSON · Markdown · CSV)"]
 ```
@@ -51,23 +51,23 @@ Raw vs. processed average FFT power spectra (50/60 Hz harmonic suppression) pair
 ![StrataScan Spectrum and XAI Diagnostics](docs/assets/ui_xai_spectrum.png)
 
 ### 2. SH Shear-Wave Inversion & TBDY 2018 Boundary Proximity Scale
-Pure NumPy/SciPy 1–3 layer slope-intercept/crossover/time-term inversion, 2D velocity-depth cross-section with a `30 m` $V_{s30}$ reference horizon, piecewise-scaled **TBDY 2018 Table 16.1 Boundary Proximity Gauge** (showing exact distance in `m/s` to the nearest class threshold), and special `ZF`/`ZE` geotechnical triggers.
+Pure NumPy/SciPy 1–3 layer slope-intercept / crossover inversion (with a 1D delay diagnostic), 2D velocity-depth cross-section with a `30 m` $V_{s30}$ reference horizon, piecewise-scaled **TBDY 2018 Table 16.1 Boundary Proximity Gauge** (showing exact distance in `m/s` to the nearest class threshold), and special `ZF`/`ZE` geotechnical triggers.
 
 ![StrataScan SH Velocity Model and TBDY 2018 Gauge](docs/assets/ui_sh_tbdy_gauge.png)
 
-### 3. Real-Field First-Break Verification vs. Human Expert GT & 2-Page PDF Export
-Headless Matplotlib Agg high-resolution rendering with soft-clipped (`tanh`) display gain—keeping `0–70 ms` pre-arrival silence crisp while revealing the faint (`0.8–3.8%` peak) far-offset refracted head waves alongside the **Refrapy Human Expert GT** curve (`AIC+Physics`: **MAE = 1.41 ms · RMSE = 1.97 ms**; `Hybrid+Physics`: **MAE = 2.55 ms · RMSE = 4.40 ms**). Both seismogram and 2D velocity-depth figures embed directly into a pure-Python `fpdf2` + `DejaVuSans` 2-page printable English/Turkish PDF engineering report.
+### 3. Synthetic-to-Field (dev-ref) Verification vs. Human Expert GT & 2-Page PDF Export
+Headless Matplotlib Agg high-resolution rendering with soft-clipped (`tanh`) display gain—keeping `0–70 ms` pre-arrival silence crisp while revealing the faint (`0.8–3.8%` peak) far-offset refracted head waves alongside the **Refrapy Human Expert GT** curve (`AIC+Physics`: **MAE = 1.41 ms · RMSE = 1.97 ms**; `Hybrid+Physics`: **MAE = 2.96 ms · RMSE = 4.77 ms**). Both seismogram and 2D velocity-depth figures embed directly into a pure-Python `fpdf2` + `DejaVuSans` 2-page printable English/Turkish PDF engineering report.
 
-![StrataScan Real Field Zero-Shot vs Human Expert GT](docs/assets/seismogram_300dpi.png)
+![StrataScan Synthetic-to-Field vs Human Expert GT](docs/assets/seismogram_300dpi.png)
 
 ---
 
 ## Verified Benchmarks (Fair Causal Comparison & Zero Data Leakage)
 
-All LightGBM training (`train_seed=100`) and validation (`val_seed=200`) data are strictly isolated from held-out benchmark suites (`test_seed=42, 43, 44`, enforced programmatically by `RESERVED_BENCHMARK_SEEDS`) and all real-world field SEG-2 shots. Reproduce all benchmark suites and the bundled real-field comparison anytime with:
+All LightGBM training (`train_seed=100`) and validation (`val_seed=200`) data are strictly isolated from held-out benchmark suites (`test_seed=42, 43, 44, 45`, enforced programmatically by `RESERVED_BENCHMARK_SEEDS`) and all real-world field SEG-2 shots. Reproduce all benchmark suites and the bundled real-field comparison anytime with:
 
 ```bash
-python benchmarks/run_benchmark.py --real-field --real-field
+python benchmarks/run_benchmark.py --real-field
 ```
 
 ### 1. Held-Out P-Wave SNR Benchmark (`test_seed=42`, 805 traces, 2–20 dB SNR, All 6 Methods incl. `+Physics` Ablations)
@@ -77,27 +77,27 @@ python benchmarks/run_benchmark.py --real-field --real-field
 | **2–5 dB** (Severe Noise) | STA/LTA (Causal) | 267 | 7.80 | 14.22 | 6.7% |
 | | STA/LTA+Physics (Causal) | 267 | 4.60 | 5.22 | 6.7% |
 | | Maeda AIC (Causal) | 267 | 7.16 | 13.54 | 14.6% |
-| | AIC+Physics (Causal) | 267 | 3.96 | 4.63 | 18.4% |
-| | LightGBM (Dual-Phase, P) | 267 | 3.07 | 11.14 | 79.4% |
-| | **Hybrid+Physics (Causal, P)** | **267** | **1.08** | **1.39** | **86.9%** |
+| | AIC+Physics (Causal) | 267 | 4.00 | 4.69 | 18.4% |
+| | LightGBM (35-feat, AIC-free) | 267 | 2.02 | 5.95 | 83.9% |
+| | **Hybrid+Physics (Causal, P)** | **267** | **1.00** | **1.34** | **90.6%** |
 | **5–10 dB** | STA/LTA (Causal) | 269 | 6.69 | 13.27 | 14.1% |
 | | STA/LTA+Physics (Causal) | 269 | 3.48 | 3.94 | 16.0% |
 | | Maeda AIC (Causal) | 269 | 4.11 | 7.54 | 26.0% |
 | | AIC+Physics (Causal) | 269 | 2.94 | 3.38 | 26.8% |
-| | LightGBM (Dual-Phase, P) | 269 | 1.61 | 7.07 | 90.3% |
-| | **Hybrid+Physics (Causal, P)** | **269** | **0.87** | **1.16** | **94.1%** |
+| | LightGBM (35-feat, AIC-free) | 269 | 1.40 | 5.61 | 92.6% |
+| | **Hybrid+Physics (Causal, P)** | **269** | **0.80** | **1.06** | **95.2%** |
 | **10–20 dB** | STA/LTA (Causal) | 269 | 5.00 | 10.52 | 35.3% |
 | | STA/LTA+Physics (Causal) | 269 | 2.45 | 2.69 | 39.0% |
 | | Maeda AIC (Causal) | 269 | 2.51 | 4.10 | 46.8% |
 | | AIC+Physics (Causal) | 269 | 2.14 | 2.31 | 48.7% |
-| | LightGBM (Dual-Phase, P) | 269 | 0.98 | 5.19 | 97.8% |
-| | **Hybrid+Physics (Causal, P)** | **269** | **0.77** | **0.89** | **98.5%** |
+| | LightGBM (35-feat, AIC-free) | 269 | 1.28 | 5.83 | 97.0% |
+| | **Hybrid+Physics (Causal, P)** | **269** | **0.86** | **0.97** | **98.5%** |
 | **Overall (2–20 dB)** | STA/LTA (Causal) | 805 | 6.49 | 12.77 | 18.8% |
 | | STA/LTA+Physics (Causal) | 805 | 3.51 | 4.08 | 20.6% |
 | | Maeda AIC (Causal) | 805 | 4.58 | 9.24 | 29.2% |
-| | AIC+Physics (Causal) | 805 | 3.01 | 3.57 | 31.3% |
-| | LightGBM (Dual-Phase, P) | 805 | 1.89 | 8.18 | 89.2% |
-| | **Hybrid+Physics (Causal, P)** | **805** | **0.90** | **1.16** | **93.2%** |
+| | AIC+Physics (Causal) | 805 | 3.02 | 3.59 | 31.3% |
+| | LightGBM (35-feat, AIC-free) | 805 | 1.57 | 5.80 | 91.2% |
+| | **Hybrid+Physics (Causal, P)** | **805** | **0.89** | **1.13** | **94.8%** |
 
 #### Causal (`zero_phase=False`) vs. Zero-Phase (`zero_phase=True`) Filter Ablation (`test_seed=42`, 805 traces)
 
@@ -107,74 +107,85 @@ python benchmarks/run_benchmark.py --real-field --real-field
 | Zero-Phase (`zero_phase=True`) | STA/LTA | −4.66 | 10.18 | 24.63 | 53.5% |
 | Causal (`zero_phase=False`) | Maeda AIC | +1.94 | 4.58 | 9.24 | 29.2% |
 | Zero-Phase (`zero_phase=True`) | Maeda AIC | −4.03 | 10.07 | 25.03 | 63.9% |
-| Dual-Phase (Causal + Zero-Phase) | LightGBM (P) | −0.07 | 1.89 | 8.18 | 89.2% |
-| **Dual-Phase + Physics** | **Hybrid+Physics (P)** | **+0.74** | **0.90** | **1.16** | **93.2%** |
+| Dual-Phase (Causal + Zero-Phase) | LightGBM (P) | −0.55 | 1.57 | 5.80 | 91.2% |
+| **Dual-Phase + Physics** | **Hybrid+Physics (P)** | **+0.74** | **0.89** | **1.13** | **94.8%** |
 
 > Zero-phase (`sosfiltfilt`) filtering introduces acausal precursor ringing (negative bias up to `−4.66 ms`), whereas purely causal filtering adds group-delay lag (`+1.94 ms`). Extracting differential features across **both** phases lets LightGBM + Physics cancel both failure modes simultaneously.
 
-### 2. Ground-Roll Stress Suite (`test_seed=43`, 264 traces, 8–16× Rayleigh Surface Waves + Scattered Coda)
+### 2. Ground-Roll Stress Suite (`test_seed=43`, 263 healthy traces, 8–16× Rayleigh Surface Waves + Scattered Coda)
 
 | Method | Traces | MAE (ms) | RMSE (ms) | Within ±2 ms | Pick Rate |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| STA/LTA (Causal) | 264 | 10.17 | 39.16 | 6.1% | 100.0% |
-| STA/LTA+Physics (Causal) | 264 | 4.04 | 4.46 | 5.7% | 100.0% |
-| Maeda AIC (Causal) | 264 | 21.87 | 69.69 | 15.2% | 100.0% |
-| AIC+Physics (Causal) | 264 | 10.85 | 34.75 | 14.4% | 100.0% |
-| LightGBM (Dual-Phase, P) | 264 | 3.85 | 25.74 | 87.5% | 100.0% |
-| **Hybrid+Physics (Causal, P)** | **264** | **1.21** | **1.67** | **86.7%** | **100.0%** |
+| STA/LTA (Causal) | 263 | 10.20 | 39.24 | 6.1% | 99.6% |
+| STA/LTA+Physics (Causal) | 263 | 4.04 | 4.47 | 5.7% | 99.6% |
+| Maeda AIC (Causal) | 263 | 21.94 | 69.82 | 15.2% | 99.6% |
+| AIC+Physics (Causal) | 263 | 10.89 | 34.82 | 14.4% | 99.6% |
+| LightGBM (35-feat, AIC-free) | 263 | 2.72 | 18.50 | 90.9% | 99.6% |
+| **Hybrid+Physics (Causal, P)** | **263** | **1.11** | **1.37** | **89.7%** | **99.6%** |
 
-### 3. Hardened SH Shear-Wave & TBDY 2018 `ZE` Verification (`test_seed=44`, 30 gathers: 15 2-Layer + 15 3-Layer, Dedicated SH Model)
+### 3. Hardened SH Shear-Wave (`seed=44`) & Deep-Contrast $V_{s30}$ Stress Subtest (`seed=45`)
 
-| Method | Traces | MAE (ms) | RMSE (ms) | Within ±2 ms | Downstream `Vs30` & TBDY 2018 Summary |
+#### Suite 3A (`test_seed=44`, 30 gathers: 15 2-Layer + 15 3-Layer, Dedicated SH Model)
+
+| Method | Traces | MAE (ms) | RMSE (ms) | Within ±2 ms | Downstream $V_{s30}$ & TBDY 2018 Summary |
 | :--- | ---: | ---: | ---: | ---: | :--- |
 | STA/LTA (Causal, SH) | 666 | 12.74 | 47.51 | 17.1% | — |
 | STA/LTA+Physics (SH) | 666 | 5.72 | 7.58 | 17.3% | — |
-| Maeda AIC (Causal) | 666 | 21.77 | 64.17 | 13.2% | — |
-| AIC+Physics (SH) | 666 | 5.06 | 7.34 | 15.3% | — |
-| LightGBM (Dual-Phase, SH) | 666 | 2.78 | 14.66 | 78.1% | — |
-| **Hybrid+Physics (SH)** | **666** | **1.51** | **2.58** | **78.8%** | **Overall `Vs30` MAE = 12.5 m/s** (`max=77.1`, extrap `60.9%`) · **2L: 21.7 m/s** (`77.2%` extrap) · **3L: 3.3 m/s** (`44.6%` extrap) · **Class Acc = 96.7%** · **`ZE` Recall = 100.0% (8/8)** |
+| Maeda AIC (SH window) | 666 | 17.63 | 59.18 | 11.0% | — |
+| AIC+Physics (SH) | 666 | 5.40 | 7.47 | 11.0% | — |
+| LightGBM (Dual-Phase, SH) | 666 | 3.79 | 19.93 | 78.2% | — |
+| **Hybrid+Physics (SH)** | **666** | **1.72** | **3.10** | **76.1%** | **Overall $V_{s30}$ MAE = 8.3 m/s** (`max=40.8`, extrap `59.5%`) · **2L: 13.4 m/s** (`73.6%` extrap) · **3L: 3.2 m/s** (`45.4%` extrap) · **Class Acc = 96.7%** · **`ZE` Recall = 100.0% (8/8)** |
 
-### 4. Multi-Shot Synthetic-to-Field Evaluation (`refrapy_ex2_shot1.dat` & `shot10.dat` vs. MIT `.sgt` Human GT)
+#### Suite 3B (`test_seed=45`, 20 gathers: True 30 m Profile w/ Unresolved Velocity Jump at 16–26 m)
 
-Evaluated across both bundled MIT Refrapy Ex2 SEG-2 shots (`45` human `.sgt` picks: `24/24` on end-on `shot1`, `21/24` on split-spread `shot10`; zero real-field waveforms in training):
+- **Mean Resolved Refraction Depth:** `13.1 m` (`56.3%` extrapolated to `30 m` via bottom-layer constant continuation)
+- **Extrapolated $V_{s30}$ MAE vs. True 30 m Profile:** **42.2 m/s** (`max = 92.9 m/s`) · **Soil Class Agreement:** **65.0%**
+- **Engineering Takeaway:** Suite 3A assumes no unseen layer below resolved refraction depth (`8.3 m/s` MAE), whereas Suite 3B exposes the real geophysical cost of unresolved deeper bedrock (`42.2 m/s` MAE, `65.0%` class agreement)—which is why StrataScan flags `<25 m` extrapolations as preliminary screening only.
+
+### 4. Multi-Shot Synthetic-to-Field (dev-ref) & Held-Out Shot Evaluation (`refrapy_ex2_shot1.dat` & `shot10.dat` vs. MIT `.sgt` Human GT)
+
+Evaluated across both bundled MIT Refrapy Ex2 SEG-2 shots (`45` human `.sgt` picks: `24/24` on end-on dev-ref `shot1`, `21/24` on held-out split-spread `shot10`; zero real-field waveforms in training):
 
 | Real-Field Scope | Method | Picked / GT | MAE (ms) | RMSE (ms) | Within ±2 ms | Notes |
 | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
-| **Combined (Ex2 Shot 1 + Shot 10)** | STA/LTA (Causal) | 44 / 45 | 6.23 | 14.32 | 36.4% | 97.8% pick rate |
-| | STA/LTA+Physics | 44 / 45 | 3.96 | 7.09 | 54.5% | Monotonic repair |
-| | Maeda AIC (Causal) | 44 / 45 | 12.96 | 44.39 | 38.6% | Single far-trace miss spikes RMSE |
-| | **AIC+Physics (Causal)** | **44 / 45** | **2.26** | **3.32** | **63.6%** | **Best real-field accuracy** (`1.41 ms` Shot 1 · `3.29 ms` Shot 10) |
-| | LightGBM (Dual-Phase, P) | 44 / 45 | 6.26 | 12.98 | 43.2% | Zero-shot domain gap on high-Q field wavelets |
-| | Hybrid+Physics (Causal, P) | 44 / 45 | 3.16 | 5.01 | 54.5% | `2.55 ms` Shot 1 · `3.90 ms` Shot 10 |
+| **Combined (Ex2 Shot 1 + Shot 10)** | STA/LTA (Causal) | 45 / 45 | 6.10 | 14.16 | 37.8% | 100.0% pick rate |
+| | STA/LTA+Physics | 45 / 45 | 3.89 | 7.01 | 55.6% | Monotonic repair |
+| | Maeda AIC (Causal) | 45 / 45 | 12.72 | 43.89 | 37.8% | Single far-trace miss spikes RMSE |
+| | **AIC+Physics (Causal)** | **45 / 45** | **2.29** | **3.30** | **62.2%** | **Best real-field accuracy** (`1.41 ms` Shot 1 · `3.29 ms` Shot 10) |
+| | LightGBM (Dual-Phase, P) | 45 / 45 | 6.06 | 13.02 | 40.0% | Domain gap on high-Q field wavelets |
+| | Hybrid+Physics (Causal, P) | 45 / 45 | 3.08 | 4.37 | 55.6% | `2.96 ms` Shot 1 · `3.22 ms` Shot 10 |
 
 #### Side-by-Side 1D Velocity Models vs. Human Expert GT (`refrapy_ex2_shot1.dat` & `shot10.dat`)
 
 | Shot & Delay Mode | Source | Inverted Velocities (m/s) | Thicknesses (m) | Fit RMSE (ms) |
 | :--- | :--- | :--- | :--- | ---: |
 | **Shot 1** (`t0=0` fixed) | Human Expert GT (`.sgt`) | `[331.4, 1803.7, 3485.5]` | `[8.81, 12.69]` | 1.17 |
-| **Shot 1** (`t0=0` fixed) | **AIC+Physics** | **`[335.7, 2002.3, 3831.7]`** | `[9.17, 14.04]` | **1.91** |
-| **Shot 1** (`t0=0` fixed) | Hybrid+Physics | `[329.4, 2361.5]` | `[9.32]` | 3.69 |
-| **Shot 1** (`t0=auto`) | Human Expert GT (`.sgt`) | `[331.5, 1770.1, 3537.0]` | `[8.76, 12.99]` | 1.17 |
+| **Shot 1** (`t0=0` fixed) | **AIC+Physics** | **`[335.7, 2002.3, 3831.8]`** | `[9.17, 14.04]` | **1.91** |
+| **Shot 1** (`t0=0` fixed) | Hybrid+Physics | `[317.2, 2325.1]` | `[8.93]` | 3.76 |
+| **Shot 1** (`t0=auto`) | Human Expert GT (`.sgt`) | `[331.5, 1770.3, 3537.2]` | `[8.76, 12.99]` | 1.17 |
 | **Shot 1** (`t0=auto`) | **AIC+Physics** | **`[380.9, 1985.5, 3835.7]`** | `[9.41, 14.02]` | **1.54** |
 | **Shot 10** (`t0=0` fixed) | Human Expert GT (`.sgt`) | `[364.5, 838.3, 1854.2]` | `[2.13, 10.40]` | 1.23 |
-| **Shot 10** (`t0=0` fixed) | Hybrid+Physics | `[329.7, 853.5, 1397.2]` | `[2.15, 7.53]` | 2.49 |
-| **Shot 10** (`t0=0` fixed) | AIC+Physics | `[482.6, 1386.8]` | `[6.45]` | 3.04 |
+| **Shot 10** (`t0=0` fixed) | AIC+Physics | `[336.4, 840.3, 1468.9]` | `[2.10, 8.18]` | 1.70 |
+| **Shot 10** (`t0=0` fixed) | Hybrid+Physics | `[326.2, 840.8, 1598.5]` | `[2.05, 9.62]` | 2.16 |
+| **Shot 10** (`t0=auto`) | Human Expert GT (`.sgt`) | `[487.3, 838.3, 1854.2]` | `[2.06, 10.24]` | 1.04 |
+| **Shot 10** (`t0=auto`) | Hybrid+Physics | `[792.2, 1598.5]` | `[9.99]` | 1.46 |
 
-> **Transparent Finding:** On relatively clean real-field SEG-2 shots (`Ex2 Shot 1 & Shot 10`), classical causal `AIC+Physics` (`2.26 ms` combined MAE) outperforms `Hybrid+Physics` (`3.16 ms`) and recovers all 3 refracting layers on `Shot 1` cleanly against Human GT. Conversely, under heavy ground roll, scattered coda, and severe synthetic noise (`2–5 dB`), `Hybrid+Physics` leads decisively (`0.90–1.51 ms` vs `3.01–10.85 ms` for `AIC+Physics`). Users can inspect all three curves (`STA/LTA`, `AIC`, `Hybrid+Physics`) directly in the workstation.
+> **Transparent Finding:** On relatively clean real-field SEG-2 shots (`Ex2 Shot 1 & Shot 10`), Causal-Bandpass Classical `AIC+Physics` (`2.29 ms` combined MAE) outperforms `Hybrid+Physics` (`3.08 ms`) and recovers all 3 refracting layers on both shots (`t0=0`). On `Shot 10` split-spread, fixing `t0=0` lets both `AIC+Physics` and `Hybrid+Physics` recover all 3 layers accurately, whereas `t0=auto` collapses L1–L2 in `Hybrid+Physics` (`[792.2, 1598.5]`). Users can switch `picker_mode` (`hybrid`, `aic_physics`, `sta_lta_physics`) and `t0` directly in the workstation.
 
 ### 5. Measured FastAPI Latency & GZip Wire Size
 
-Measured locally on v0.2.0 via FastAPI `TestClient` (15 iterations after 2 warmup runs, dedicated `P` & `SH` LightGBM models preloaded in `app.state`, `GZipMiddleware` active):
+Measured locally on v0.3.0 via FastAPI `TestClient` (15 iterations after 2 warmup runs — 10 iterations for heavy `4000×24` SEG-2 — with dedicated `P` & `SH` LightGBM models preloaded in `app.state` and `GZipMiddleware` active):
 
 | Endpoint | Payload / Scenario | p50 Latency | p95 Latency | Wire Size (GZip) | Uncompressed |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| `POST /api/v1/pick` | 24ch SEG-Y (compact picks JSON) | **77.2 ms** | 90.4 ms | **1.9 KB** | 8.0 KB |
-| `POST /api/v1/pick` | 24ch SEG-Y (`include_waveforms=true`) | **138.7 ms** | 140.2 ms | **67.9 KB** | 265.7 KB *(3.9×)* |
-| `POST /api/v1/pick` | Real-Field SEG-2 (`4000 Hz × 4000`, compact) | **286.8 ms** | 299.8 ms | **1.9 KB** | 8.2 KB |
-| `POST /api/v1/pick` | Real-Field SEG-2 (`include_waveforms=true`) | **613.0 ms** | 644.6 ms | **753.6 KB** | 2,351.3 KB *(3.1×)* |
-| `POST /api/v1/model` | 3-Layer SH Refraction + $V_{s30}$ + TBDY 2018 | **7.1 ms** | 7.4 ms | **1.1 KB** | 2.8 KB |
-| `POST /api/v1/report` | Deterministic TBDY 2018 JSON + Markdown | **1.4 ms** | 1.6 ms | **1.0 KB** | 2.4 KB |
-| `POST /api/v1/report/pdf` | 2-Page EN/TR Unicode PDF | **43.9 ms** | 84.3 ms | **25.7 KB** | 28.7 KB |
+| `POST /api/v1/pick` | 24ch SEG-Y (compact picks JSON) | **130.3 ms** | 131.6 ms | **1.9 KB** | 8.0 KB |
+| `POST /api/v1/pick` | 24ch SEG-Y (`include_waveforms=true`) | **192.3 ms** | 217.1 ms | **67.8 KB** | 264.6 KB *(3.9×)* |
+| `POST /api/v1/pick` | Real-Field SEG-2 (`4000 Hz × 4000`, compact) | **758.4 ms** | 803.0 ms | **1.9 KB** | 8.2 KB |
+| `POST /api/v1/pick` | Real-Field SEG-2 (`include_waveforms=true`) | **1,085.8 ms** | 1,152.9 ms | **754.9 KB** | 2,415.7 KB *(3.2×)* |
+| `POST /api/v1/spectrum` | Average FFT + Single-Trace STFT | **13.0 ms** | 15.2 ms | — | 7.1 KB |
+| `POST /api/v1/model` | 2-Layer SH Refraction + $V_{s30}$ | **8.0 ms** | 9.0 ms | **0.8 KB** | 1.9 KB |
+| `POST /api/v1/report` | Deterministic TBDY 2018 JSON + Markdown | **1.3 ms** | 1.7 ms | **1.1 KB** | 2.8 KB |
+| `POST /api/v1/report/pdf` | 2-Page EN/TR Unicode PDF + charts | **259.2 ms** | 304.9 ms | **154.5 KB** | 186.0 KB |
 
 ---
 
@@ -183,7 +194,7 @@ Measured locally on v0.2.0 via FastAPI `TestClient` (15 iterations after 2 warmu
 - **Deterministic TBDY 2018 Engine (Zero LLM/RAG):** Regulatory soil classification thresholds (`180 / 360 / 760 / 1500 m/s`) and mandatory `ZF`/`ZE` geotechnical triggers are implemented as pure, audited, unit-tested Python logic with strict Pydantic v2 contracts—eliminating hallucination risk in safety-critical engineering workflows.
 - **Strict `P` vs. `SH` Geophysical Integrity (`SPEC 5.1`):** Raw P-wave (`Vp`) refraction models cannot silently flow into $V_{s30}$ or TBDY 2018 (`compute_vs30_from_refraction_model` raises `ValueError`). Empirical $V_p \to V_s$ conversion requires explicit opt-in, sets `is_empirical_estimate=True`, and stamps every JSON, Markdown, UI, and PDF output as preliminary / non-code-compliant.
 - **Quiet-Weighted Harmonic 50/60 Hz Notch:** Standard unweighted Butler–Russell harmonic subtraction leaks fake 50 Hz sine waves into quiet pre-arrival windows whenever strong broadband ground roll is present. StrataScan weights samples via robust MAD attenuation and applies a narrowband spectral-prominence gate (`≥ +6 dB`) before subtracting mains hum.
-- **Safe Native ML Serialization:** Instead of `pickle` or `joblib` (arbitrary code execution risk), wave-type-dedicated LightGBM boosters ship as lightweight native text models (**805 KB P** `models/first_break_lgbm_p.txt` and **841 KB SH** `models/first_break_lgbm_sh.txt`) embedded inside the Python wheel (`stratascan/assets/`) and paired with JSON feature manifests (`.meta.json`).
+- **Safe Native ML Serialization:** Instead of `pickle` or `joblib` (arbitrary code execution risk), wave-type-dedicated LightGBM boosters ship as lightweight native text models (**836 KB P** `models/first_break_lgbm_p.txt` and **825 KB SH** `models/first_break_lgbm_sh.txt`, 35 AIC-free features) embedded inside the Python wheel (`stratascan/assets/`) and paired with JSON feature manifests (`.meta.json`).
 - **1D Single-Shot Modeling Transparency:** Every `RefractionModel` explicitly documents its 1D horizontal-layer assumption—noting that dipping bedrock interfaces produce apparent velocities and low-velocity inversions (hidden layers) require reciprocal shots or borehole control.
 - **Zero-Native-Dep Bilingual PDF Reporting:** Built on pure-Python `fpdf2` + Matplotlib's bundled `DejaVuSans` TrueType fonts rather than `weasyprint` (no Cairo/Pango C libraries), preserving small Linux containers and flawless English/Turkish (`ş, ğ, ı, İ, ö, ü, ç`) typography.
 
@@ -268,12 +279,12 @@ stratascan/
 ├── Dockerfile & docker-compose.yml # Multi-stage non-root python:3.11-slim + libgomp1 + HEALTHCHECK
 ├── scripts/start_demo.sh           # Single-container launcher for Spaces / Render
 ├── data/sample/                    # Bundled SEG-Y, Refrapy Ex2 Shot 1 & Shot 10 SEG-2 + .sgt (<900 KB) + ATTRIBUTION.md
-├── models/                         # Dedicated LightGBM P (805 KB) & SH (841 KB) native .txt + .meta.json models
-├── benchmarks/run_benchmark.py     # Leakage-free seed=42/43/44, causal ablation & --real-field suite
+├── models/                         # Dedicated LightGBM P (836 KB) & SH (825 KB) native .txt + .meta.json models
+├── benchmarks/run_benchmark.py     # Leakage-free seed=42/43/44/45, causal ablation & --real-field suite
 ├── src/stratascan/
 │   ├── io/                         # ObsPy SEG-2/SEG-Y reader (pre-trigger trim) & synthetic generator
 │   ├── preprocessing/              # Quiet-weighted 50/60 Hz notch, dual-phase BP, AGC, channel QC
-│   ├── picking/                    # STA/LTA, Maeda AIC, 39-feat LightGBM, LOESS physics filter, ensemble
+│   ├── picking/                    # STA/LTA, Maeda AIC, 35-feat AIC-free LightGBM, LOESS physics filter, ensemble
 │   ├── modeling/                   # 1–3 layer refraction inversion & harmonic Vs30
 │   ├── standards/                  # Deterministic TBDY 2018 Table 16.1 engine & Pydantic schema
 │   ├── viz/                        # Plotly seismogram/XAI/t-x, Matplotlib 300 DPI PNG, fpdf2 PDF

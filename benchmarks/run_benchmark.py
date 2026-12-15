@@ -139,6 +139,18 @@ class SHClassificationReport:
 
 
 @dataclass(frozen=True)
+class Vs30DeepContrastStressReport:
+    """Suite 3B (`seed=45`): 30 m deep-contrast Vs30 stress subtest below refraction depth."""
+
+    n_gathers: int
+    mean_resolved_depth_m: float
+    mean_extrapolated_pct: float
+    vs30_mae_m_s: float
+    vs30_max_err_m_s: float
+    soil_class_accuracy_pct: float
+
+
+@dataclass(frozen=True)
 class RefractionModelSummary:
     """Compact summary of a fitted 1D refraction velocity model."""
 
@@ -347,7 +359,7 @@ def run_benchmark(
         normalization="peak",
     )
     sta_cfg = STALTAConfig.for_wave_type("P")
-    aic_cfg = AICConfig()
+    aic_cfg = AICConfig.for_wave_type("P")
     phys_cfg = PhysicsFilterConfig.for_wave_type("P")
     ml_picker = LightGBMFirstBreakPicker(MLPickerConfig(model_path=p_model, wave_type="P"))
     ens_cfg = EnsembleConfig(
@@ -500,7 +512,7 @@ def _collect_picker_suite_rows(
     """Evaluate all 6 methods (including +Physics ablations) on a synthetic suite."""
     wt = "SH" if wave_type == "SH" else "P"
     sta_cfg = STALTAConfig.for_wave_type(wt)
-    aic_cfg = AICConfig()
+    aic_cfg = AICConfig.for_wave_type(wt)
     phys_cfg = PhysicsFilterConfig.for_wave_type(wt)
     ml_picker = LightGBMFirstBreakPicker(MLPickerConfig(model_path=model_path, wave_type=wt))
     ens_cfg = EnsembleConfig(
@@ -731,13 +743,7 @@ def run_sh_ze_benchmark(
             )
         )
 
-    prep_cfg = PreprocessingConfig(
-        detrend_mode="linear",
-        notch_freq_hz=50.0,
-        bandpass_low_hz=8.0,
-        bandpass_high_hz=120.0,
-        zero_phase=False,
-    )
+    prep_cfg = PreprocessingConfig.for_wave_type("SH")
     picker_rows = _collect_picker_suite_rows(
         [("SH Wave (2L+3L, Faulty)", gathers)],
         prep_cfg=prep_cfg,
@@ -749,6 +755,7 @@ def run_sh_ze_benchmark(
     ens_cfg = EnsembleConfig(
         prep_config=prep_cfg,
         sta_lta_config=STALTAConfig.for_wave_type("SH"),
+        aic_config=AICConfig.for_wave_type("SH"),
         ml_config=MLPickerConfig(model_path=sh_model, wave_type="SH"),
         physics_config=PhysicsFilterConfig.for_wave_type("SH"),
         wave_type="SH",
@@ -819,6 +826,106 @@ def run_sh_ze_benchmark(
     )
 
 
+def run_vs30_deep_contrast_stress(
+    *,
+    n_gathers: int = 20,
+    n_traces: int = 24,
+    seed: int = 45,
+    model_path: Path | None = None,
+) -> Vs30DeepContrastStressReport:
+    """Suite 3B (`seed=45`): True 30 m profile with unresolved velocity jump at 16–26 m."""
+    sh_model = resolve_model_path(model_path, wave_type="SH")
+    rng = np.random.default_rng(seed)
+    prep_cfg = PreprocessingConfig.for_wave_type("SH")
+    ml_picker = LightGBMFirstBreakPicker(MLPickerConfig(model_path=sh_model, wave_type="SH"))
+    ens_cfg = EnsembleConfig(
+        prep_config=prep_cfg,
+        sta_lta_config=STALTAConfig.for_wave_type("SH"),
+        aic_config=AICConfig.for_wave_type("SH"),
+        ml_config=MLPickerConfig(model_path=sh_model, wave_type="SH"),
+        physics_config=PhysicsFilterConfig.for_wave_type("SH"),
+        wave_type="SH",
+    )
+
+    errs: list[float] = []
+    resolved_depths: list[float] = []
+    extrap_pcts: list[float] = []
+    cls_matches = 0
+
+    for g_idx in range(n_gathers):
+        vs1 = float(rng.uniform(140.0, 220.0))
+        vs2 = vs1 + float(rng.uniform(90.0, 160.0))
+        vs3 = vs2 + float(rng.uniform(90.0, 170.0))
+        # Unresolved deep bedrock velocity jump starting at 16-26 m below standard ~12 m survey
+        vs4_deep = float(rng.uniform(780.0, 1250.0))
+        h1 = float(rng.uniform(3.5, 5.5))
+        h2 = float(rng.uniform(5.5, 8.5))
+        deep_iface = float(rng.uniform(16.0, 26.0))
+        h3 = max(4.0, deep_iface - h1 - h2)
+
+        # Synthetic gather observes the 3 shallow interfaces (48 m spread) while truth has 4 layers
+        shallow_obs_model = LayerModel(velocities_m_s=(vs1, vs2, vs3), thicknesses_m=(h1, h2))
+        offsets_preview = 2.0 + np.arange(n_traces, dtype=np.float64) * 2.0
+        fb_prev, _ = compute_refraction_first_breaks(
+            offsets_preview, shallow_obs_model, trigger_delay_s=0.0
+        )
+        rec_len = max(0.50, min(1.20, float(np.max(fb_prev)) / 0.75))
+        syn = generate_synthetic_gather(
+            SyntheticConfig(
+                n_traces=n_traces,
+                near_offset_m=2.0,
+                receiver_spacing_m=2.0,
+                sampling_rate_hz=2000.0,
+                record_length_s=rec_len,
+                layer_model=shallow_obs_model,
+                wavelet_type="minimum_phase" if g_idx % 2 == 0 else "ricker",
+                dominant_freq_hz=float(rng.uniform(18.0, 40.0)),
+                snr_db=float(rng.uniform(8.0, 18.0)),
+                add_mains_hum=True,
+                mains_freq_hz=50.0,
+                mains_hum_ratio=0.10,
+                add_coda=True,
+                coda_amp_ratio=0.15,
+                apply_far_offset_attenuation=True,
+                trigger_delay_s=0.0,
+                seed=int(seed * 100 + g_idx),
+            )
+        )
+
+        true_30m_layers = [
+            VsLayer(thickness_m=h1, vs_m_s=vs1),
+            VsLayer(thickness_m=h2, vs_m_s=vs2),
+            VsLayer(thickness_m=h3, vs_m_s=vs3),
+            VsLayer(thickness_m=None, vs_m_s=vs4_deep),
+        ]
+        true_vs30 = compute_vs30(true_30m_layers).vs30_m_s
+        true_cls = classify_tbdy2018(true_vs30).soil_class.value
+
+        ens_res = pick_gather_ensemble(syn.gather, config=ens_cfg, ml_picker=ml_picker)
+        ref = fit_refraction_model(
+            syn.gather.offsets_m,
+            ens_res.pick_times_s,
+            wave_type="SH",
+            valid_mask=ens_res.valid_mask,
+        )
+        vs30_res = compute_vs30_from_refraction_model(ref)
+        pred_cls = classify_tbdy2018(vs30_res.vs30_m_s).soil_class.value
+        errs.append(abs(vs30_res.vs30_m_s - true_vs30))
+        resolved_depths.append(vs30_res.resolved_depth_m)
+        extrap_pcts.append(100.0 * vs30_res.extrapolated_thickness_m / vs30_res.target_depth_m)
+        if pred_cls == true_cls:
+            cls_matches += 1
+
+    return Vs30DeepContrastStressReport(
+        n_gathers=n_gathers,
+        mean_resolved_depth_m=float(np.mean(resolved_depths)),
+        mean_extrapolated_pct=float(np.mean(extrap_pcts)),
+        vs30_mae_m_s=float(np.mean(errs)),
+        vs30_max_err_m_s=float(np.max(errs)),
+        soil_class_accuracy_pct=100.0 * cls_matches / n_gathers,
+    )
+
+
 def _fit_summary(
     source: str,
     delay_mode: str,
@@ -861,7 +968,7 @@ def run_real_field_benchmark(
 
     prep_cfg = PreprocessingConfig(notch_freq_hz=50.0, zero_phase=False)
     sta_cfg = STALTAConfig.for_wave_type("P")
-    aic_cfg = AICConfig()
+    aic_cfg = AICConfig.for_wave_type("P")
     phys_cfg = PhysicsFilterConfig.for_wave_type("P")
     ml_picker = LightGBMFirstBreakPicker(MLPickerConfig(model_path=p_model, wave_type="P"))
     ens_cfg = EnsembleConfig(
@@ -882,12 +989,35 @@ def run_real_field_benchmark(
         shot_x = sensor_x_by_id[shot_id]
         raw_shot_picks = picks_by_shot[shot_id]
 
-        # Align SGT geophone picks to SEG-2 trace indices via absolute offset
+        # Align SGT geophone picks using signed position when headers permit, else |offset|
         gt_times_s = np.full(gather.n_traces, np.nan, dtype=np.float64)
         gt_mask = np.zeros(gather.n_traces, dtype=np.bool_)
+        has_signed = len(gather.trace_metadata) == gather.n_traces
+        signed_coords = (
+            np.array(
+                [
+                    float(m.receiver_x_m - m.source_x_m)
+                    if (m.receiver_x_m is not None and m.source_x_m is not None)
+                    else float("nan")
+                    for m in gather.trace_metadata
+                ],
+                dtype=np.float64,
+            )
+            if has_signed
+            else np.array([], dtype=np.float64)
+        )
+        use_signed = (
+            signed_coords.size == gather.n_traces
+            and bool(np.all(np.isfinite(signed_coords)))
+            and np.unique(np.round(signed_coords, 4)).size == gather.n_traces
+        )
         for geo_id, pick_s in raw_shot_picks.items():
-            expected_offset = abs(sensor_x_by_id[geo_id] - shot_x)
-            diffs = np.abs(gather.offsets_m - expected_offset)
+            if use_signed:
+                expected_pos = sensor_x_by_id[geo_id] - shot_x
+                diffs = np.abs(signed_coords - expected_pos)
+            else:
+                expected_pos = abs(sensor_x_by_id[geo_id] - shot_x)
+                diffs = np.abs(gather.offsets_m - expected_pos)
             tr_idx = int(np.argmin(diffs))
             if diffs[tr_idx] <= 0.25 and not gt_mask[tr_idx]:
                 gt_times_s[tr_idx] = pick_s
@@ -1174,6 +1304,7 @@ def main() -> None:
         model_path=p_model,
     )
     sh_report = run_sh_ze_benchmark(model_path=sh_model)
+    sh_stress = run_vs30_deep_contrast_stress(model_path=sh_model)
     sample_report = run_sample_consistency_check(model_path=p_model)
     real_field_report = (
         run_real_field_benchmark(model_path=p_model) if args.real_field else None
@@ -1185,7 +1316,7 @@ def main() -> None:
     )
 
     print(
-        f"\nStrataScan v0.2.0 Fair Benchmark "
+        f"\nStrataScan v0.3.0 Fair Benchmark "
         f"(gathers/bucket={args.gathers_per_bucket}, test_seed={args.seed}, "
         f"p_model={p_model.name}, sh_model={sh_model.name})\n"
     )
@@ -1197,7 +1328,7 @@ def main() -> None:
     print(format_filter_comparison_table(filter_rows))
     print("\n### 3. Suite 2 (seed=43): P-Wave with 8-16x Rayleigh Ground Roll + Coda\n")
     print(format_markdown_table(gr_rows))
-    print("\n### 4. Suite 3 (seed=44): Hardened SH Shear-Wave & TBDY 2018 Verification\n")
+    print("\n### 4. Suite 3A (seed=44): Hardened SH Shear-Wave & TBDY 2018 Verification\n")
     print(format_markdown_table(sh_report.picker_rows))
     print(
         f"\n- SH Gathers: {sh_report.n_gathers} "
@@ -1214,6 +1345,16 @@ def main() -> None:
         f"mean_extrap={sh_report.three_layer_extrapolated_pct:.1f}%"
         f"\n- Soil Class Accuracy: {sh_report.soil_class_accuracy_pct:.1f}% | "
         f"ZE Recall: {sh_report.ze_recall_pct:.1f}%"
+    )
+    print(
+        "\n#### Suite 3B (seed=45): Deep-Contrast Vs30 Extrapolation Stress Test "
+        "(Unresolved 16-26 m Bedrock)\n"
+        f"- Gathers: {sh_stress.n_gathers} | Mean Resolved Depth: "
+        f"{sh_stress.mean_resolved_depth_m:.1f} m "
+        f"(mean_extrap={sh_stress.mean_extrapolated_pct:.1f}%)\n"
+        f"- Extrapolated Vs30 MAE vs True 30 m Profile: {sh_stress.vs30_mae_m_s:.1f} m/s "
+        f"(max={sh_stress.vs30_max_err_m_s:.1f} m/s)\n"
+        f"- Soil Class Agreement: {sh_stress.soil_class_accuracy_pct:.1f}%"
     )
     print("\n### 5. Sample SEG-Y Consistency Check (`data/sample/sample_refraction_24ch.sgy`)\n")
     print(
@@ -1258,6 +1399,7 @@ def main() -> None:
             "filter_comparison": [asdict(r) for r in filter_rows],
             "ground_roll_benchmark": [asdict(r) for r in gr_rows],
             "sh_ze_benchmark": asdict(sh_report),
+            "vs30_deep_contrast_stress": asdict(sh_stress),
             "sample_consistency": asdict(sample_report),
             "real_field": asdict(real_field_report) if real_field_report is not None else None,
         }

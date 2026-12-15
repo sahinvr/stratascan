@@ -115,7 +115,7 @@ def resolve_model_path(
     return repo_default
 
 # Reserved benchmark seed range to guard against accidental train/test leakage
-RESERVED_BENCHMARK_SEEDS: frozenset[int] = frozenset({42, 43, 44})
+RESERVED_BENCHMARK_SEEDS: frozenset[int] = frozenset({42, 43, 44, 45})
 
 
 @dataclass(frozen=True)

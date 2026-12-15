@@ -12,14 +12,14 @@
 
 ## 2. Explicit Architectural Decisions (Trade-offs)
 - **No RAG / LLM in Core MVP:** First-break picking and velocity inversion are numerical signal processing / ML problems, and TBDY 2018 soil classes (ZA–ZF) are deterministic thresholds. Using deterministic rules guarantees 100% reproducibility and zero hallucination.
-- **Pure `pip` Lightweight Stack (No `pyGIMLi` / Conda in MVP):** Core 2–3 layer refraction modeling (slope-intercept / time-term) is implemented with `NumPy` + `SciPy` to keep the Docker image small (<500 MB), CI fast, and free-tier cloud deployment reliable.
+- **Pure `pip` Lightweight Stack (No `pyGIMLi` / Conda in Core):** Core 1–3 layer refraction modeling (`slope-intercept / crossover with 1D delay diagnostic`) is implemented with `NumPy` + `SciPy`, paired with a multi-target `Dockerfile` (`api` headless target without Plotly/Streamlit/Pandas; `ui` target; default `demo` target `< 1.2 GB`) for fast CI and reliable free-tier deployment.
 - **Decoupled API & UI:** All domain logic lives behind `FastAPI` + `Pydantic`. The initial UI uses `Streamlit` + `Plotly`, allowing a future React/TypeScript frontend or commercial reporting module to plug into the exact same API without refactoring.
 
 ---
 
 ## 3. Tech Stack
 - **Language:** Python 3.11+
-- **Seismic & Scientific:** `obspy`, `numpy`, `scipy`, `swprocess` (optional/MASW module), `lightgbm`
+- **Seismic & Scientific:** `obspy`, `numpy`, `scipy`, `lightgbm`
 - **Backend & Validation:** `fastapi`, `uvicorn`, `pydantic`, `structlog`
 - **UI & Visualization:** `streamlit`, `plotly`
 - **Testing & Quality:** `pytest`, `pytest-cov`, `httpx`, `ruff`, `mypy`
@@ -60,7 +60,7 @@ stratascan/
 │   │   ├── physics_filter.py   # Offset-monotonicity & spatial coherence outlier filter
 │   │   └── ensemble.py         # Consensus picker + confidence score (high / medium / low)
 │   ├── modeling/
-│   │   ├── refraction.py       # Pure NumPy/SciPy t-x slope-intercept / time-term 2-3 layer model
+│   │   ├── refraction.py       # Pure NumPy/SciPy t-x slope-intercept / crossover (1D delay diagnostic) 1-3 layer model
 │   │   └── vs30.py             # Harmonic-mean Vs30 calculator & MASW dispersion interface
 │   ├── standards/
 │   │   └── tbdy2018.py         # Deterministic TBDY 2018 soil class (ZA-ZF) & structured report schema
@@ -91,9 +91,9 @@ stratascan/
 - **No Silent Shortcuts:** Raw $V_p$ models MUST NOT be fed directly into $V_{s30}$ or TBDY 2018 classification (`compute_vs30_from_refraction_model` raises `ValueError`). Any empirical $V_p \to V_s$ conversion requires explicit opt-in (`estimate_vs_from_vp()` + `allow_empirical_vs=True`), MUST be flagged with `is_empirical_estimate=True`, and MUST stamp resulting TBDY 2018 reports as preliminary/non-code-compliant.
 
 ### 5.2 Signal Preprocessing, Hybrid Picking & Confidence Scoring
-- **Preprocessing & Channel QC:** Linear/DC detrending, Butler–Russell harmonic (or IIR) 50 Hz mains-hum suppression, configurable Butterworth bandpass (`zero_phase=False` causal and `zero_phase=True` zero-phase), peak/AGC normalization, and robust local/global dead & corrupted channel detection.
-- **Dual-Phase ML & Physics Filter:** Feature extraction computes 39 scale-invariant multi-scale features jointly from both causal (`zero_phase=False`) and zero-phase (`zero_phase=True`) traces to control filter precursor ringing and group-delay bias. Strictly causal STA/LTA (with consecutive-sample trigger persistence) and causal Maeda AIC operate without future lookahead, fused with wave-type-dedicated native LightGBM boosters (`models/first_break_lgbm_p.txt` ~805 KB for P-wave; `models/first_break_lgbm_sh.txt` ~841 KB for SH-wave; <5 MB each) and filtered by a physics-informed velocity-cone consensus + local Theil-Sen + min-slowness weighted isotonic (PAVA) monotonicity filter.
-- **Confidence & Human-in-the-Loop (HIL):** Every trace outputs a calibrated `[0, 1]` confidence score mapped to `high` / `medium` / `low` alongside an explicit `flagged_reason` (`dead_channel`, `corrupted_channel`, `physics_outlier_corrected`, `low_local_snr`, `picker_disagreement`, `low_ml_confidence`) and supports manual pick overrides.
+- **Preprocessing & Channel QC:** Linear/DC detrending, quiet-weighted Butler–Russell harmonic (or IIR) 50/60 Hz mains-hum suppression, causal-default Butterworth bandpass (`zero_phase=False`, optional `zero_phase=True` only for diagnostic ML branch), peak/AGC normalization, and per-branch local/global dead, unplugged (`RMS < 3%` median), & corrupted channel detection (`detect_faulty_channels()`).
+- **Dual-Phase ML & Physics Filter (AIC-Decoupled):** Feature extraction computes **35 scale-invariant multi-scale features** jointly from causal (`zero_phase=False`) and zero-phase (`zero_phase=True`) traces—deliberately decoupled from AIC (`0` AIC features in LightGBM) so ML remains independent under severe noise/ground roll. Causal STA/LTA (`Causal-Bandpass Classical`) and wave-type-calibrated causal Maeda AIC (`AICConfig.for_wave_type`) run alongside wave-type-dedicated native LightGBM boosters (`models/first_break_lgbm_p.txt` ~836 KB for P-wave; `models/first_break_lgbm_sh.txt` ~825 KB for SH-wave; <5 MB each) and filter through a velocity-cone consensus + local Theil-Sen + min-slowness weighted isotonic (PAVA) monotonicity filter. Users can switch `picker_mode` (`hybrid`, `aic_physics`, `sta_lta_physics`).
+- **Heuristic Confidence & Human-in-the-Loop (HIL):** Every trace outputs a **heuristic composite `[0, 1]`** confidence score (combining SNR, inter-picker agreement, and physics residual—not a statistically calibrated probability) mapped to `high` / `medium` / `low` alongside an explicit `flagged_reason` (`dead_channel`, `corrupted_channel`, `physics_outlier_corrected`, `low_local_snr`, `picker_disagreement`, `low_ml_confidence`) and supports manual pick overrides.
 
 ### 5.3 $V_{s30}$ & Deterministic TBDY 2018 Classification
 - **Harmonic Mean $V_{s30}$:** Exact $V_{s30} = 30 / \sum (h_i / V_{s,i})$ over the top 30 m with exact truncation at 30.0 m. If resolved depth is `< 30 m`, the deepest layer velocity is extrapolated constantly (`extrapolation_method="bottom_layer_constant"`), setting `extrapolated=True`, recording `extrapolated_thickness_m`, and emitting an explicit warning.
@@ -107,7 +107,7 @@ stratascan/
 
 ### 5.4 Synthetic Benchmark & Data Leakage Prevention
 - **Realistic Field Degradations:** 2–25 dB variable SNR, causal Ricker and minimum-phase (Berlage) wavelets, 50 Hz mains hum (with 3rd harmonic), random dead/corrupted channels, and far-offset geometric + anelastic attenuation, paired with exact analytical multi-layer refraction ground truth.
-- **Strict Seed Isolation:** LightGBM training (`train_seed=100`, gather space `100_001..`) and validation (`val_seed=200`, gather space `200_001..`) MUST NEVER overlap any held-out benchmark suite (`RESERVED_BENCHMARK_SEEDS = {42, 43, 44}`). `TrainingConfig` enforces this guard programmatically.
+- **Strict Seed Isolation:** LightGBM training (`train_seed=100`, gather space `100_001..`) and validation (`val_seed=200`, gather space `200_001..`) MUST NEVER overlap any held-out benchmark suite (`RESERVED_BENCHMARK_SEEDS = {42, 43, 44, 45}`). `TrainingConfig` enforces this guard programmatically.
 
 ---
 
@@ -124,8 +124,8 @@ stratascan/
 - **Seismic Visualization (`src/stratascan/viz/`):**
   - Standard geophysical orientation: **`t = 0` at top**, time increasing downward; depth increasing downward.
   - Interactive Plotly modes (Wiggle + Variable Area, p98-clipped Bipolar Seismic Density, Hybrid, confidence-coded pick overlays, single-trace XAI panel, $t$–$x$ + 2D velocity-depth cross-section with 30 m $V_{s30}$ reference line), headless 300 DPI Matplotlib PNG export, and printable bilingual engineering PDF export (`pdf_report.py`).
-- **Docker & CI Requirements (v0.2):**
-  - Multi-stage lightweight Linux container (`python:3.11-slim`, target image `< 1.2 GB`, dependency layer cached, non-root `stratascan` user, `HEALTHCHECK` on `/health` checking `model_loaded`) MUST install **`libgomp1`** (`apt-get install -y --no-install-recommends libgomp1`) so LightGBM's OpenMP runtime loads cleanly on Linux.
+- **Docker & CI Requirements (v0.3):**
+  - Multi-target lightweight Linux container (`python:3.11-slim` with `api`, `ui`, and default `demo` targets; default image `< 1.2 GB`, dependency layer cached, root-owned read-only `/app`, non-root `stratascan` user, per-target `HEALTHCHECK` on `:8000/health` or `:8501/_stcore/health`) MUST install **`libgomp1`** (`apt-get install -y --no-install-recommends libgomp1`) so LightGBM's OpenMP runtime loads cleanly on Linux.
   - Installed wheels MUST embed `stratascan/assets/first_break_lgbm_p.txt` (+ `.meta.json`), `first_break_lgbm_sh.txt` (+ `.meta.json`), and `stratascan/assets/samples/` (including `sample_refraction_24ch.sgy`, `refrapy_ex2_shot1.dat`, `refrapy_ex2_shot10.dat`, `refrapy_ex2_picks.sgt`) via `importlib.resources`.
   - GitHub Actions CI (`permissions: contents: read`) runs across Python `3.11` & `3.12` (`ruff check .`, `mypy src/`, `pytest -v --cov=stratascan --cov-fail-under=80`, wheel asset + clean-venv lazy-import isolation checks) plus a live `docker build` + `/health` + `/api/v1/pick` + `/api/v1/report/pdf` smoke test on every push and pull request.
 
