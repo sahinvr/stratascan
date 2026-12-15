@@ -445,3 +445,91 @@ def test_dynamic_pdf_zf_warnings_and_tall_png_pagination() -> None:
     wave_x = np.asarray(fig_xai.data[0].x, dtype=np.float64)
     assert float(wave_x[0]) == pytest.approx(50.0)
     assert float(wave_x[-1]) == pytest.approx(249.0)
+
+
+def test_static_plots_decoupled_from_plotly_and_pdf_hardening(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """static_plots stays Plotly-free; pdf_report handles C0/non-BMP, shallow+ZF, and banner."""
+    import subprocess
+    import sys
+
+    from stratascan.modeling.vs30 import VsLayer, compute_vs30
+    from stratascan.standards.tbdy2018 import SiteSpecialConditions, build_tbdy2018_report
+    from stratascan.viz import pdf_report
+
+    # 1. Verify stratascan.viz.static_plots imports cleanly without loading plotly
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; sys.modules['plotly'] = None; "
+                "import stratascan.viz.static_plots as sp; "
+                "assert hasattr(sp, 'export_velocity_model_png')"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"static_plots imported plotly unexpectedly: {proc.stderr}"
+
+    # 2. _safe_text strips C0/DEL control characters and non-BMP emojis without DejaVu crash
+    sanitized = pdf_report._safe_text("Site\x00-\x1f\x7f 🌍 Subsurface\tReport")
+    assert sanitized == "Site - Subsurface Report"
+
+    # 3. Spy on PDF text calls to verify shallow+ZF co-warning, KPI overflow, and unverified banner
+    rendered_texts: list[str] = []
+    orig_multi_cell = pdf_report._StrataScanPDF.multi_cell
+    orig_cell = pdf_report._StrataScanPDF.cell
+
+    def _spy_multi_cell(self: object, *args: object, **kwargs: object) -> object:
+        if len(args) >= 3 and isinstance(args[2], str):
+            rendered_texts.append(args[2])
+        elif isinstance(kwargs.get("text"), str):
+            rendered_texts.append(str(kwargs["text"]))
+        return orig_multi_cell(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    def _spy_cell(self: object, *args: object, **kwargs: object) -> object:
+        if len(args) >= 3 and isinstance(args[2], str):
+            rendered_texts.append(args[2])
+        elif isinstance(kwargs.get("text"), str):
+            rendered_texts.append(str(kwargs["text"]))
+        return orig_cell(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(pdf_report._StrataScanPDF, "multi_cell", _spy_multi_cell)
+    monkeypatch.setattr(pdf_report._StrataScanPDF, "cell", _spy_cell)
+
+    vs30_shallow = compute_vs30(
+        [VsLayer(thickness_m=15.0, vs_m_s=190.0), VsLayer(thickness_m=None, vs_m_s=310.0)],
+        is_measured_vs=True,
+        is_empirical_estimate=False,
+    )
+    rep_shallow_zf = build_tbdy2018_report(
+        vs30_shallow,
+        special_conditions=SiteSpecialConditions(liquefaction_potential=True),
+        site_id="ZF\x00-\U0001f680-SHALLOW",
+    )
+    pdf_bytes = pdf_report.build_engineering_pdf_report(
+        pdf_report.PDFReportInput(
+            site_id="ZF\x00-\U0001f680-SHALLOW",
+            source_name="very_long_source_" + ("x" * 90) + ".sg2",
+            wave_type="SH",
+            lang="en",
+            n_traces=24,
+            n_picked=24,
+            dead_channels=tuple(range(1, 20)),
+            muted_channels=tuple(range(20, 35)),
+            manual_overrides_count=9999,
+            rmse_ms=1.23,
+            r_squared=0.987,
+            tbdy_report=rep_shallow_zf,
+            unverified_client_report=True,
+        )
+    )
+    assert pdf_bytes[:5] == b"%PDF-"
+    joined = "\n".join(rendered_texts)
+    assert "CLIENT-SUPPLIED (UNVERIFIED MODEL)" in joined
+    assert "MANDATORY SITE-SPECIFIC STUDY (ZF)" in joined
+    assert "Shallow profile (>5 m" in joined

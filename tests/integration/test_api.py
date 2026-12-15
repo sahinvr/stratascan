@@ -710,3 +710,181 @@ def test_pdf_trust_boundary_rejects_p_wave_measured_vs_forge_and_handles_404(
     resp_404 = client.post("/api/v1/pick", json={"source": "sample"})
     assert resp_404.status_code == 404
     assert resp_404.json()["error_code"] == "not_found"
+
+
+def test_v030_strict_schemas_body_limit_upload_guards_and_picker_mode(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify v0.3.0 strict schema guards, 413 body limit + CORS, upload guards, and picker_mode."""
+    # 1. /health reports per-wave models_loaded
+    h_body = client.get("/health").json()
+    assert h_body["models_loaded"] == {"P": True, "SH": True}
+
+    # 2. extra='forbid' rejects unknown fields on /api/v1/pick & /api/v1/model
+    resp_extra = client.post(
+        "/api/v1/pick",
+        json={"source": "sample", "unknown_field": 123},
+    )
+    assert resp_extra.status_code == 422
+
+    # 3. Non-finite JSON constants (NaN / Infinity) are rejected cleanly (400/422, never 500)
+    resp_nan = client.post(
+        "/api/v1/pick",
+        content='{"source":"sample","filters":{"notch_freq_hz":NaN}}',
+        headers={"Content-Type": "application/json"},
+    )
+    assert resp_nan.status_code in (400, 422)
+
+    resp_inf = client.post(
+        "/api/v1/model",
+        content=(
+            '{"wave_type":"P","offsets_m":[2.0,4.0,6.0],'
+            '"pick_times_ms":[4.0,8.0,Infinity]}'
+        ),
+        headers={"Content-Type": "application/json"},
+    )
+    assert resp_inf.status_code in (400, 422)
+
+    # 4. MaxBodySizeMiddleware returns 413 with CORS headers
+    small_settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        env="test",
+        log_level="WARNING",
+        max_upload_mb=1,
+        max_pdf_image_mb=1,
+    )
+    small_app = create_app(settings=small_settings)
+    with TestClient(small_app, raise_server_exceptions=False) as small_client:
+        oversized = "{" + ('"x":"' + "a" * (7 * 1024 * 1024)) + '"}'
+        resp_413 = small_client.post(
+            "/api/v1/pick",
+            content=oversized,
+            headers={
+                "Content-Type": "application/json",
+                "Origin": "http://localhost:8501",
+            },
+        )
+        assert resp_413.status_code == 413
+        assert resp_413.json()["error_code"] == "payload_too_large"
+        assert resp_413.headers.get("access-control-allow-origin") == "http://localhost:8501"
+
+    # 5. Overlong upload filename (>300 chars) and empty file never trigger HTTP 500
+    long_name = ("a" * 320) + ".sgy"
+    resp_long = client.post(
+        "/api/v1/pick",
+        files={"file": (long_name, SAMPLE_SEGY_PATH.read_bytes(), "application/octet-stream")},
+    )
+    assert resp_long.status_code == 200
+    assert len(resp_long.json()["source_name"]) <= 128
+
+    resp_empty = client.post(
+        "/api/v1/pick",
+        files={"file": ("empty.sgy", b"", "application/octet-stream")},
+    )
+    assert resp_empty.status_code == 400
+
+    # 6. Invalid multipart options JSON returns 422 (never 500)
+    resp_bad_opts = client.post(
+        "/api/v1/pick",
+        files={"file": ("sample.sgy", SAMPLE_SEGY_PATH.read_bytes(), "application/octet-stream")},
+        data={"options": '{"notch_freq_hz": NaN}'},
+    )
+    assert resp_bad_opts.status_code == 422
+
+    # 7. Missing wave-type model in app.state.ml_pickers returns 503 (no SH->P fallback)
+    orig_pickers = dict(getattr(client.app.state, "ml_pickers", {}))
+    try:
+        client.app.state.ml_pickers = {"P": orig_pickers["P"]}
+        resp_missing_sh = client.post(
+            "/api/v1/pick",
+            json={"source": "synthetic", "wave_type": "SH"},
+        )
+        assert resp_missing_sh.status_code == 503
+    finally:
+        client.app.state.ml_pickers = orig_pickers
+
+    # 8. picker_mode='aic_physics' uses AIC+Physics (unflagged traces equal aic_ms exactly)
+    resp_aic = client.post(
+        "/api/v1/pick",
+        json={"source": "sample", "picker_mode": "aic_physics"},
+    )
+    assert resp_aic.status_code == 200
+    unflagged_matches = 0
+    for p in resp_aic.json()["picks"]:
+        if (
+            p["final_pick_ms"] is not None
+            and p["aic_ms"] is not None
+            and p["flagged_reason"] is None
+        ):
+            assert p["final_pick_ms"] == pytest.approx(p["aic_ms"], abs=1e-6)
+            unflagged_matches += 1
+    assert unflagged_matches > 0
+
+
+def test_v030_pdf_corrupt_png_and_tampered_model_guards(client: TestClient) -> None:
+    """Verify PIL PNG integrity verification, model tamper checks, and standalone banner."""
+    # 1. Valid 24-byte PNG signature + IHDR but corrupted/truncated body -> 400
+    ihdr_payload = struct.pack(">IIBBBBB", 100, 100, 8, 2, 0, 0, 0)
+    corrupt_png = (
+        b"\x89PNG\r\n\x1a\n"
+        + struct.pack(">I", 13)
+        + b"IHDR"
+        + ihdr_payload
+        + b"\xde\xad\xbe\xef"
+        + b"CORRUPT_BODY"
+    )
+    resp_corrupt = client.post(
+        "/api/v1/report/pdf",
+        json={
+            "site_id": "CORRUPT-PNG",
+            "seismogram_png_b64": base64.b64encode(corrupt_png).decode("ascii"),
+        },
+    )
+    assert resp_corrupt.status_code == 400
+
+    # 2. Tampered model.vs30 inconsistent with model.layers -> 422
+    resp_sh = client.post(
+        "/api/v1/model",
+        json={
+            "wave_type": "SH",
+            "offsets_m": [2.0, 4.0, 6.0, 8.0, 10.0, 12.0],
+            "pick_times_ms": [10.0, 20.0, 30.0, 40.0, 50.0, 60.0],
+            "n_layers": 1,
+        },
+    )
+    assert resp_sh.status_code == 200
+    sh_model = resp_sh.json()
+    tampered_vs30 = dict(sh_model)
+    tampered_vs30["vs30"] = {**sh_model["vs30"], "vs30_m_s": 999.0}
+    resp_tamper = client.post(
+        "/api/v1/report/pdf",
+        json={"site_id": "TAMPER-VS30", "wave_type": "SH", "model": tampered_vs30},
+    )
+    assert resp_tamper.status_code == 422
+
+    # 3. Layer with wave_type='P' inside SH payload forgery -> 422
+    tampered_layer = dict(sh_model)
+    tampered_layer["layers"] = [{**sh_model["layers"][0], "wave_type": "P"}]
+    resp_layer_p = client.post(
+        "/api/v1/report/pdf",
+        json={"site_id": "TAMPER-P-LAYER", "wave_type": "SH", "model": tampered_layer},
+    )
+    assert resp_layer_p.status_code == 422
+
+    # 4. Standalone tbdy_report without model succeeds (unverified client banner rendered)
+    rep_resp = client.post(
+        "/api/v1/report",
+        json={"site_id": "STANDALONE-01", "vs30_m_s": 420.0, "is_measured_vs": True},
+    )
+    assert rep_resp.status_code == 200
+    resp_standalone_pdf = client.post(
+        "/api/v1/report/pdf",
+        json={
+            "site_id": "STANDALONE-01",
+            "wave_type": "SH",
+            "tbdy_report": rep_resp.json()["report"],
+        },
+    )
+    assert resp_standalone_pdf.status_code == 200
+    assert resp_standalone_pdf.content[:5] == b"%PDF-"

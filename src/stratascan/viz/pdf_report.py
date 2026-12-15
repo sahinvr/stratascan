@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import logging
+import re
 import struct
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -72,6 +73,7 @@ class PDFReportInput:
     warnings: tuple[str, ...] = ()
     seismogram_png: bytes | None = None
     velocity_png: bytes | None = None
+    unverified_client_report: bool = False
     generated_at_utc: str = field(
         default_factory=lambda: datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
     )
@@ -92,7 +94,7 @@ class _StrataScanPDF(FPDF):
     def __init__(self, *, lang: ReportLanguage, generated_at: str) -> None:
         super().__init__(orientation="P", unit="mm", format="A4")
         self._lang = lang
-        self._generated_at = generated_at
+        _ = generated_at
         reg_path, bold_path = _dejavu_font_paths()
         self.add_font("DejaVu", "", str(reg_path))
         self.add_font("DejaVu", "B", str(bold_path))
@@ -143,6 +145,10 @@ def _labels(lang: ReportLanguage) -> dict[str, str]:
                 "UYARI: Vs değerleri Vp'den ampirik olarak tahmin edilmiştir (is_empirical_estimate"
                 "=True). Bu sonuç yalnızca ön değerlendirme amaçlıdır; TBDY 2018 resmi tasarım "
                 "raporlarında kullanılamaz."
+            ),
+            "unverified_warn": (
+                "İSTEMCİ KAYNAKLI (DOĞRULANMAMIŞ MODEL): Ham tabaka hız modeli sunulmadığı için "
+                "sunucu Vs30 katman tutarlılığını bağımsız olarak doğrulayamamıştır."
             ),
             "zf_warn": (
                 "ZORUNLU ÖZEL ARAŞTIRMA (ZF): TBDY 2018 Bölüm 16.4 gereği sahaya özel "
@@ -196,6 +202,10 @@ def _labels(lang: ReportLanguage) -> dict[str, str]:
         "empirical_warn": (
             "WARNING: Vs values were empirically estimated from Vp (is_empirical_estimate=True). "
             "Preliminary screening only — NOT compliant for official TBDY 2018 structural design."
+        ),
+        "unverified_warn": (
+            "CLIENT-SUPPLIED (UNVERIFIED MODEL): No server-verified layer model accompanied this "
+            "report; Vs30 consistency with subsurface layers could not be audited server-side."
         ),
         "zf_warn": (
             "MANDATORY SITE-SPECIFIC STUDY (ZF): Per TBDY 2018 Section 16.4, dedicated "
@@ -307,8 +317,9 @@ def _count_wrapped_lines(pdf: FPDF, width: float, line_h: float, text: str) -> i
 
 
 def _safe_text(text: str) -> str:
-    """Normalize rare whitespace/control chars so DejaVu renders cleanly."""
-    return " ".join(text.replace("\r", " ").replace("\n", " ").split())
+    """Strip C0/DEL control chars and non-BMP glyphs outside DejaVuSans coverage."""
+    cleaned = re.sub(r"[\x00-\x1f\x7f\U00010000-\U0010ffff]", " ", text)
+    return " ".join(cleaned.split())
 
 
 def _render_section_heading(pdf: _StrataScanPDF, title: str) -> None:
@@ -416,7 +427,14 @@ def build_engineering_pdf_report(data: PDFReportInput) -> bytes:
         pdf.set_y(max(box_y + box_h + 2.0, pdf.get_y() + 2.0))
         pdf.set_line_width(0.2)
 
-        # Prominent warning banners for empirical, non-measured, shallow extrap, or ZF triggers
+        # Prominent warning banners for unverified client report, empirical, shallow, or ZF triggers
+        if data.unverified_client_report:
+            pdf.set_fill_color(254, 243, 199)
+            pdf.set_draw_color(217, 119, 6)
+            pdf.set_text_color(146, 64, 14)
+            pdf.set_font("DejaVu", "B", 7.8)
+            pdf.multi_cell(186.0, 4.3, lbl["unverified_warn"], border=1, fill=True)
+            pdf.ln(1.5)
         if rep.is_empirical_vs_estimate or not rep.is_measured_vs:
             pdf.set_fill_color(254, 243, 199)
             pdf.set_draw_color(217, 119, 6)
@@ -424,7 +442,14 @@ def build_engineering_pdf_report(data: PDFReportInput) -> bytes:
             pdf.set_font("DejaVu", "B", 7.8)
             pdf.multi_cell(186.0, 4.3, lbl["empirical_warn"], border=1, fill=True)
             pdf.ln(1.5)
-        elif rep.code_compliance_status == "preliminary_shallow_extrapolation_not_code_compliant":
+        bottom_vs = rep.layers[-1].vs_m_s if rep.layers else None
+        is_shallow_extrap = rep.extrapolated_to_30m and (
+            (30.0 - rep.resolved_depth_m) > 5.0 or (bottom_vs is not None and bottom_vs <= 760.0)
+        )
+        if (
+            rep.code_compliance_status == "preliminary_shallow_extrapolation_not_code_compliant"
+            or (is_shallow_extrap and rep.is_measured_vs and not rep.is_empirical_vs_estimate)
+        ):
             pdf.set_fill_color(254, 243, 199)
             pdf.set_draw_color(217, 119, 6)
             pdf.set_text_color(146, 64, 14)
@@ -483,9 +508,19 @@ def build_engineering_pdf_report(data: PDFReportInput) -> bytes:
         pdf.set_text_color(100, 116, 139)
         pdf.cell(col_w - 5.0, 3.8, k_lbl)
         pdf.set_xy(x0 + 2.0, kpi_y + 5.8)
-        pdf.set_font("DejaVu", "B", 8.2)
         pdf.set_text_color(15, 23, 42)
-        pdf.cell(col_w - 5.0, 4.8, k_val)
+        val_txt = _safe_text(k_val)
+        max_w = col_w - 5.0
+        font_pt = 8.2
+        pdf.set_font("DejaVu", "B", font_pt)
+        while pdf.get_string_width(val_txt) > max_w and font_pt > 6.2:
+            font_pt -= 0.4
+            pdf.set_font("DejaVu", "B", font_pt)
+        if pdf.get_string_width(val_txt) > max_w:
+            while len(val_txt) > 3 and pdf.get_string_width(val_txt + "...") > max_w:
+                val_txt = val_txt[:-1]
+            val_txt = val_txt + "..."
+        pdf.cell(max_w, 4.8, val_txt)
     pdf.set_y(kpi_y + 14.5)
 
     # --- Velocity-Depth Layer Table ---

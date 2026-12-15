@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import io
 import json
 import re
 import struct
@@ -14,6 +15,7 @@ from typing import Any, cast
 
 import numpy as np
 from fastapi import APIRouter, HTTPException, Request, Response
+from PIL import Image, UnidentifiedImageError
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
@@ -47,6 +49,7 @@ from stratascan.io.reader import (
 from stratascan.io.synthetic import LayerModel, SyntheticConfig, generate_synthetic_gather
 from stratascan.modeling.refraction import (
     RefractionConfig,
+    WaveType,
     estimate_vs_from_vp,
     fit_refraction_model,
 )
@@ -70,17 +73,18 @@ from stratascan.viz.pdf_report import (
     PDFReportLayer,
     build_engineering_pdf_report,
 )
-from stratascan.viz.seismic_plots import export_velocity_model_png
 from stratascan.viz.spectral import compute_average_fft_spectrum, compute_trace_spectrogram
+from stratascan.viz.static_plots import export_velocity_model_png
 
 router = APIRouter()
 
-SAMPLE_SEGY_PATH = (
-    Path(__file__).resolve().parents[3] / "data" / "sample" / "sample_refraction_24ch.sgy"
-)
-REAL_FIELD_SEG2_PATH = (
-    Path(__file__).resolve().parents[3] / "data" / "sample" / "refrapy_ex2_shot1.dat"
-)
+
+def _reject_non_finite(constant: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant '{constant}' is not allowed.")
+
+
+def _parse_json_strict(raw: str) -> Any:
+    return json.loads(raw, parse_constant=_reject_non_finite)
 
 
 def _inline_json_schema_defs(schema: dict[str, Any]) -> dict[str, Any]:
@@ -109,14 +113,14 @@ def _inline_json_schema_defs(schema: dict[str, Any]) -> dict[str, Any]:
 
 
 def resolve_sample_path(filename: str, sample_dir: Path | None = None) -> Path:
-    """Resolve sample dataset path across repo checkout, configured dir, and wheel assets."""
-    repo_candidate = Path(__file__).resolve().parents[3] / "data" / "sample" / filename
-    if repo_candidate.is_file():
-        return repo_candidate
+    """Resolve sample dataset path across configured dir, repo checkout, and wheel assets."""
     if sample_dir is not None:
         cfg_candidate = Path(sample_dir) / filename
         if cfg_candidate.is_file():
             return cfg_candidate
+    repo_candidate = Path(__file__).resolve().parents[3] / "data" / "sample" / filename
+    if repo_candidate.is_file():
+        return repo_candidate
     try:
         asset = resources.files("stratascan.assets.samples").joinpath(filename)
         if asset.is_file():
@@ -130,14 +134,27 @@ def _finite_or_none(value: float) -> float | None:
     return float(value) if np.isfinite(value) else None
 
 
-def _to_preprocessing_config(params: FilterParams) -> PreprocessingConfig:
+def _to_preprocessing_config(
+    params: FilterParams,
+    *,
+    wave_type: WaveType = "P",
+) -> PreprocessingConfig:
+    base = PreprocessingConfig.for_wave_type(wave_type)
     return PreprocessingConfig(
         detrend_mode=params.detrend_mode,
         notch_freq_hz=params.notch_freq_hz,
         notch_harmonics=params.notch_harmonics,
         notch_method=params.notch_method,
-        bandpass_low_hz=params.bandpass_low_hz,
-        bandpass_high_hz=params.bandpass_high_hz,
+        bandpass_low_hz=(
+            params.bandpass_low_hz
+            if params.bandpass_low_hz is not None
+            else base.bandpass_low_hz
+        ),
+        bandpass_high_hz=(
+            params.bandpass_high_hz
+            if params.bandpass_high_hz is not None
+            else base.bandpass_high_hz
+        ),
         bandpass_order=params.bandpass_order,
         zero_phase=params.zero_phase,
         normalization=params.normalization,
@@ -199,12 +216,15 @@ async def _read_uploaded_gather(
     settings: Settings,
 ) -> tuple[SeismicGather, str]:
     raw_name = upload.filename or "upload.sgy"
-    safe_name = Path(raw_name).name
-    if not safe_name:
+    base_name = Path(raw_name).name
+    if not base_name:
         raise SeismicValidationError("Uploaded file must have a valid filename.")
 
-    # Validate extension before reading bytes
-    detect_seismic_format(Path(safe_name))
+    # Validate extension before truncating long stems or reading bytes
+    detect_seismic_format(Path(base_name))
+    ext = Path(base_name).suffix.lower()
+    stem = Path(base_name).stem[: max(1, 128 - len(ext))]
+    safe_name = f"{stem}{ext}"
 
     max_bytes = settings.max_upload_mb * 1024 * 1024
     payload = await upload.read(max_bytes + 1)
@@ -216,7 +236,7 @@ async def _read_uploaded_gather(
         )
 
     with tempfile.TemporaryDirectory() as tmp_dir:
-        tmp_path = Path(tmp_dir) / safe_name
+        tmp_path = Path(tmp_dir) / f"upload{ext}"
         tmp_path.write_bytes(payload)
         gather = await run_in_threadpool(
             read_seismic_file,
@@ -235,31 +255,39 @@ async def _parse_pick_input(
 
     if "multipart/form-data" in content_type:
         form = await request.form()
-        raw_options = form.get("options")
-        if isinstance(raw_options, str) and raw_options.strip():
-            try:
-                opts = PickRequest.model_validate_json(raw_options)
-            except ValidationError as exc:
-                raise HTTPException(status_code=422, detail=exc.errors()) from exc
-        else:
-            opts = PickRequest()
+        try:
+            raw_options = form.get("options")
+            if isinstance(raw_options, str) and raw_options.strip():
+                try:
+                    opts_payload = _parse_json_strict(raw_options)
+                    opts = PickRequest.model_validate(opts_payload)
+                except (json.JSONDecodeError, ValueError) as exc:
+                    raise HTTPException(
+                        status_code=422, detail=f"Invalid options JSON: {exc}"
+                    ) from exc
+                except ValidationError as exc:
+                    raise HTTPException(status_code=422, detail=exc.errors()) from exc
+            else:
+                opts = PickRequest()
 
-        uploaded = form.get("file")
-        if isinstance(uploaded, UploadFile):
-            gather, source_name = await _read_uploaded_gather(uploaded, settings)
+            uploaded = form.get("file")
+            if isinstance(uploaded, UploadFile):
+                gather, source_name = await _read_uploaded_gather(uploaded, settings)
+                return gather, source_name, opts
+
+            gather, source_name = await run_in_threadpool(
+                _load_gather_from_source, opts.source, opts.sample_name, opts.synthetic, settings
+            )
             return gather, source_name, opts
-
-        gather, source_name = await run_in_threadpool(
-            _load_gather_from_source, opts.source, opts.sample_name, opts.synthetic, settings
-        )
-        return gather, source_name, opts
+        finally:
+            await form.close()
 
     # Default JSON mode (empty body falls back to PickRequest defaults)
     body_bytes = await request.body()
     if body_bytes.strip():
         try:
-            payload = json.loads(body_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            payload = _parse_json_strict(body_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
         opts = PickRequest.model_validate(payload)
     else:
@@ -279,30 +307,38 @@ async def _parse_spectrum_input(
 
     if "multipart/form-data" in content_type:
         form = await request.form()
-        raw_options = form.get("options")
-        if isinstance(raw_options, str) and raw_options.strip():
-            try:
-                opts = SpectrumRequest.model_validate_json(raw_options)
-            except ValidationError as exc:
-                raise HTTPException(status_code=422, detail=exc.errors()) from exc
-        else:
-            opts = SpectrumRequest()
+        try:
+            raw_options = form.get("options")
+            if isinstance(raw_options, str) and raw_options.strip():
+                try:
+                    opts_payload = _parse_json_strict(raw_options)
+                    opts = SpectrumRequest.model_validate(opts_payload)
+                except (json.JSONDecodeError, ValueError) as exc:
+                    raise HTTPException(
+                        status_code=422, detail=f"Invalid options JSON: {exc}"
+                    ) from exc
+                except ValidationError as exc:
+                    raise HTTPException(status_code=422, detail=exc.errors()) from exc
+            else:
+                opts = SpectrumRequest()
 
-        uploaded = form.get("file")
-        if isinstance(uploaded, UploadFile):
-            gather, source_name = await _read_uploaded_gather(uploaded, settings)
+            uploaded = form.get("file")
+            if isinstance(uploaded, UploadFile):
+                gather, source_name = await _read_uploaded_gather(uploaded, settings)
+                return gather, source_name, opts
+
+            gather, source_name = await run_in_threadpool(
+                _load_gather_from_source, opts.source, opts.sample_name, opts.synthetic, settings
+            )
             return gather, source_name, opts
-
-        gather, source_name = await run_in_threadpool(
-            _load_gather_from_source, opts.source, opts.sample_name, opts.synthetic, settings
-        )
-        return gather, source_name, opts
+        finally:
+            await form.close()
 
     body_bytes = await request.body()
     if body_bytes.strip():
         try:
-            payload = json.loads(body_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            payload = _parse_json_strict(body_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
         opts = SpectrumRequest.model_validate(payload)
     else:
@@ -367,14 +403,24 @@ def _render_markdown_report(report: TBDY2018Report) -> str:
 async def health_check(request: Request) -> HealthResponse:
     """Return service health and LightGBM model readiness."""
     settings = cast(Settings, request.app.state.settings)
+    ml_pickers = cast(
+        dict[str, LightGBMFirstBreakPicker],
+        getattr(request.app.state, "ml_pickers", {}) or {},
+    )
     picker = cast(LightGBMFirstBreakPicker | None, request.app.state.ml_picker)
     model_name = cast(str | None, getattr(request.app.state, "model_name", None))
+    models_loaded = {
+        "P": ml_pickers.get("P") is not None,
+        "SH": ml_pickers.get("SH") is not None,
+    }
+    all_ready = all(models_loaded.values()) and (picker is not None)
     return HealthResponse(
         status="ok",
         version=__version__,
         environment=settings.env,
-        model_loaded=picker is not None,
-        model_name=model_name if picker is not None else None,
+        model_loaded=all_ready,
+        model_name=model_name if all_ready else None,
+        models_loaded=models_loaded,
     )
 
 
@@ -384,7 +430,7 @@ async def health_check(request: Request) -> HealthResponse:
     tags=["picking"],
     openapi_extra={
         "requestBody": {
-            "required": True,
+            "required": False,
             "content": {
                 "application/json": {
                     "schema": _inline_json_schema_defs(PickRequest.model_json_schema())
@@ -392,12 +438,13 @@ async def health_check(request: Request) -> HealthResponse:
                 "multipart/form-data": {
                     "schema": {
                         "type": "object",
-                        "required": ["file"],
                         "properties": {
                             "file": {
                                 "type": "string",
                                 "format": "binary",
-                                "description": "SEG-Y (.sgy/.segy) or SEG-2 (.sg2/.dat) file.",
+                                "description": (
+                                    "SEG-Y (.sgy/.segy) or SEG-2 (.sg2/.seg2/.dat) file."
+                                ),
                             },
                             "options": {
                                 "type": "string",
@@ -423,10 +470,12 @@ async def pick_first_breaks(request: Request) -> PickResponse:
         dict[str, LightGBMFirstBreakPicker],
         getattr(request.app.state, "ml_pickers", {}) or {},
     )
-    default_picker = cast(LightGBMFirstBreakPicker | None, request.app.state.ml_picker)
-    picker = ml_pickers.get(opts.wave_type) or default_picker
+    picker = ml_pickers.get(opts.wave_type)
     if picker is None:
-        raise HTTPException(status_code=503, detail="LightGBM model artifact is not loaded.")
+        raise HTTPException(
+            status_code=503,
+            detail=f"LightGBM model artifact for wave_type={opts.wave_type} is not loaded.",
+        )
 
     # Validate muted_traces and manual_overrides_ms indices and bounds BEFORE picking
     muted_set: set[int] = set()
@@ -453,11 +502,15 @@ async def pick_first_breaks(request: Request) -> PickResponse:
         if tr_idx not in muted_set:
             manual_overrides_s[tr_idx] = float(ov_ms) / 1000.0
 
-    prep_cfg = _to_preprocessing_config(opts.filters)
+    prep_cfg = _to_preprocessing_config(opts.filters, wave_type=opts.wave_type)
     ens_res = await run_in_threadpool(
         pick_gather_ensemble,
         gather,
-        config=EnsembleConfig(prep_config=prep_cfg, wave_type=opts.wave_type),
+        config=EnsembleConfig(
+            prep_config=prep_cfg,
+            wave_type=opts.wave_type,
+            picker_mode=opts.picker_mode,
+        ),
         ml_picker=picker,
         muted_indices=muted_set,
         manual_overrides_s=manual_overrides_s,
@@ -533,7 +586,7 @@ async def pick_first_breaks(request: Request) -> PickResponse:
     tags=["spectral"],
     openapi_extra={
         "requestBody": {
-            "required": True,
+            "required": False,
             "content": {
                 "application/json": {
                     "schema": _inline_json_schema_defs(SpectrumRequest.model_json_schema())
@@ -541,12 +594,13 @@ async def pick_first_breaks(request: Request) -> PickResponse:
                 "multipart/form-data": {
                     "schema": {
                         "type": "object",
-                        "required": ["file"],
                         "properties": {
                             "file": {
                                 "type": "string",
                                 "format": "binary",
-                                "description": "SEG-Y (.sgy/.segy) or SEG-2 (.sg2/.dat) file.",
+                                "description": (
+                                    "SEG-Y (.sgy/.segy) or SEG-2 (.sg2/.seg2/.dat) file."
+                                ),
                             },
                             "options": {
                                 "type": "string",
@@ -570,7 +624,7 @@ async def compute_spectrum_endpoint(request: Request) -> SpectrumResponse:
             f"for gather with {gather.n_traces} traces."
         )
 
-    prep_cfg = _to_preprocessing_config(opts.filters)
+    prep_cfg = _to_preprocessing_config(opts.filters, wave_type=opts.wave_type)
     prep_active = await run_in_threadpool(preprocess_gather, gather, prep_cfg)
 
     avg_spec = await run_in_threadpool(
@@ -798,13 +852,26 @@ def _validate_and_decode_png(b64_str: str, *, max_bytes: int) -> bytes:
             f"PNG image dimensions ({width}x{height}) exceed safety limits "
             f"(max {_MAX_PNG_DIM}x{_MAX_PNG_DIM}, {_MAX_PNG_PIXELS:,} pixels)."
         )
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            img.verify()
+        with Image.open(io.BytesIO(raw)) as img:
+            img.load()
+    except (OSError, ValueError, UnidentifiedImageError) as exc:
+        raise ValueError(
+            f"Uploaded seismogram image is corrupted or unreadable: {exc}"
+        ) from exc
     return raw
 
 
 def _verify_and_build_pdf_tbdy_report(payload: PDFReportRequest) -> TBDY2018Report | None:
     """Recompute and verify TBDY 2018 classification deterministically on the server."""
     if payload.model is not None:
-        is_p_wave_model = payload.model.wave_type == "P" or payload.wave_type == "P"
+        is_p_wave_model = (
+            payload.model.wave_type == "P"
+            or payload.wave_type == "P"
+            or any(ly.wave_type == "P" for ly in payload.model.layers)
+        )
         claims_measured = payload.model.is_measured_vs or any(
             ly.is_measured_vs for ly in payload.model.layers
         )
@@ -848,6 +915,11 @@ def _verify_and_build_pdf_tbdy_report(payload: PDFReportRequest) -> TBDY2018Repo
             is_measured_vs=payload.model.is_measured_vs,
             is_empirical_estimate=is_emp,
         )
+        if abs(vs30_res.vs30_m_s - payload.model.vs30.vs30_m_s) > 0.5:
+            raise HTTPException(
+                status_code=422,
+                detail="Client model.vs30 conflicts with deterministic Vs30 computed from layers.",
+            )
         verified = build_tbdy2018_report(
             vs30_res,
             special_conditions=payload.special_conditions,
@@ -979,11 +1051,19 @@ def _render_pdf_sync(payload: PDFReportRequest, settings: Settings) -> bytes:
                     is_empirical_estimate=ly.is_empirical_estimate,
                 )
             )
-        if m.offsets_m and m.observed_times_ms and m.predicted_times_ms and m.layers:
+        if (
+            m.offsets_m
+            and len(m.offsets_m) == len(m.observed_times_ms) == len(m.predicted_times_ms)
+            and m.layers
+        ):
             layer_dicts: tuple[dict[str, float | int | str | bool | None], ...] = tuple(
                 ly.model_dump() for ly in m.layers
             )
-            vs30_val = m.vs30.vs30_m_s if m.vs30 is not None else None
+            vs30_val = (
+                verified_tbdy.vs30_m_s
+                if verified_tbdy is not None
+                else (m.vs30.vs30_m_s if m.vs30 is not None else None)
+            )
             velocity_png = export_velocity_model_png(
                 offsets_m=np.asarray(m.offsets_m, dtype=np.float64),
                 observed_times_ms=np.asarray(m.observed_times_ms, dtype=np.float64),
@@ -1014,11 +1094,21 @@ def _render_pdf_sync(payload: PDFReportRequest, settings: Settings) -> bytes:
         warnings=tuple(warnings_list),
         seismogram_png=seismogram_png,
         velocity_png=velocity_png,
+        unverified_client_report=(payload.model is None and payload.tbdy_report is not None),
     )
     return build_engineering_pdf_report(pdf_input)
 
 
-@router.post("/api/v1/report/pdf", tags=["standards"])
+@router.post(
+    "/api/v1/report/pdf",
+    tags=["standards"],
+    responses={
+        200: {
+            "content": {"application/pdf": {}},
+            "description": "Printable 1-2 page bilingual engineering PDF report.",
+        }
+    },
+)
 async def generate_pdf_report_endpoint(
     payload: PDFReportRequest,
     request: Request,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -15,6 +16,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from starlette.responses import Response
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from stratascan import __version__
 from stratascan.api.routes import router
@@ -31,8 +33,84 @@ from stratascan.picking.ml_picker import (
 logger = get_logger(__name__)
 
 
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
 def _request_id_of(request: Request) -> str | None:
     return getattr(request.state, "request_id", None)
+
+
+def _sanitize_error_message(raw: str) -> str:
+    """Redact host filesystem paths before returning error text in HTTP responses."""
+    return re.sub(r"(/[^ \n\r\t'\"]+|[A-Za-z]:\\[^ \n\r\t'\"]+)", "<path>", raw)
+
+
+class _PayloadTooLargeError(Exception):
+    """Internal signal raised when streamed HTTP request body exceeds limit."""
+
+
+class MaxBodySizeMiddleware:
+    """Pure ASGI middleware bounding Content-Length and streamed request bytes before parsing."""
+
+    def __init__(self, app: ASGIApp, *, max_body_bytes: int) -> None:
+        self.app = app
+        self.max_body_bytes = max_body_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = {k.lower(): v for k, v in scope.get("headers", [])}
+        raw_cl = headers.get(b"content-length")
+        if raw_cl is not None:
+            try:
+                content_length = int(raw_cl.decode("ascii"))
+            except ValueError:
+                content_length = -1
+            if content_length > self.max_body_bytes:
+                resp = JSONResponse(
+                    status_code=413,
+                    content=ErrorResponse(
+                        error_code="payload_too_large",
+                        message="Request body exceeds maximum allowed size.",
+                    ).model_dump(),
+                )
+                await resp(scope, receive, send)
+                return
+
+        received_bytes = 0
+
+        async def bounded_receive() -> Message:
+            nonlocal received_bytes
+            message = await receive()
+            if message["type"] == "http.request":
+                chunk = message.get("body", b"")
+                received_bytes += len(chunk)
+                if received_bytes > self.max_body_bytes:
+                    raise _PayloadTooLargeError()
+            return message
+
+        response_started = False
+
+        async def checked_send(message: Message) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, bounded_receive, checked_send)
+        except _PayloadTooLargeError:
+            if not response_started:
+                resp = JSONResponse(
+                    status_code=413,
+                    content=ErrorResponse(
+                        error_code="payload_too_large",
+                        message="Request body exceeds maximum allowed size.",
+                    ).model_dump(),
+                )
+                await resp(scope, receive, send)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -49,14 +127,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ),
     )
     application.state.settings = cfg
-    application.add_middleware(
-        CORSMiddleware,
-        allow_origins=cfg.cors_origins,
-        allow_credentials=False,
-        allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["Content-Type", "X-Request-ID"],
-    )
-    application.add_middleware(GZipMiddleware, minimum_size=1024)
 
     # Preload lightweight P & SH LightGBM picker artifacts via multi-tier path resolver
     ml_pickers: dict[str, LightGBMFirstBreakPicker] = {}
@@ -79,7 +149,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
-        req_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
+        raw_req_id = request.headers.get("X-Request-ID", "").strip()
+        req_id = raw_req_id if _REQUEST_ID_RE.fullmatch(raw_req_id) else uuid.uuid4().hex[:12]
         request.state.request_id = req_id
         start = time.perf_counter()
 
@@ -187,7 +258,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> JSONResponse:
         payload = ErrorResponse(
             error_code="bad_request",
-            message=str(exc),
+            message=_sanitize_error_message(str(exc)),
             request_id=_request_id_of(request),
         )
         return JSONResponse(status_code=400, content=payload.model_dump())
@@ -197,9 +268,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         request: Request,
         exc: FileNotFoundError,
     ) -> JSONResponse:
+        msg = _sanitize_error_message(str(exc))
+        if "model" in msg.lower() or "font" in msg.lower():
+            logger.error("server_asset_missing", request_id=_request_id_of(request), detail=msg)
+            payload = ErrorResponse(
+                error_code="service_unavailable",
+                message="Required server artifact is unavailable.",
+                request_id=_request_id_of(request),
+            )
+            return JSONResponse(status_code=503, content=payload.model_dump())
         payload = ErrorResponse(
             error_code="not_found",
-            message=str(exc),
+            message=msg,
             request_id=_request_id_of(request),
         )
         return JSONResponse(status_code=404, content=payload.model_dump())
@@ -238,6 +318,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return JSONResponse(status_code=500, content=payload.model_dump())
 
     application.include_router(router)
+
+    # Register ASGI middleware bottom-up so CORSMiddleware stays outermost (wraps 413/500)
+    max_body_bytes = int((max(cfg.max_upload_mb, cfg.max_pdf_image_mb * 2.0) + 4.0) * 1024 * 1024)
+    application.add_middleware(GZipMiddleware, minimum_size=1024)
+    application.add_middleware(MaxBodySizeMiddleware, max_body_bytes=max_body_bytes)
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=cfg.cors_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Content-Type", "X-Request-ID"],
+    )
     return application
 
 

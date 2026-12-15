@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from stratascan.io.synthetic import WaveletType
 from stratascan.modeling.refraction import LayerCountMode, WaveType
-from stratascan.picking.ensemble import ConfidenceLevel
+from stratascan.picking.ensemble import ConfidenceLevel, PickerMode
 from stratascan.preprocessing.filters import DetrendMode, NormalizationMode, NotchMethod
 from stratascan.standards.tbdy2018 import SiteSpecialConditions, TBDY2018Report
 
@@ -37,21 +37,22 @@ class HealthResponse(BaseModel):
     environment: str
     model_loaded: bool
     model_name: str | None = None
+    models_loaded: dict[str, bool] = Field(default_factory=dict)
 
 
 class FilterParams(BaseModel):
     """Configurable preprocessing filter settings."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     detrend_mode: DetrendMode = "linear"
     notch_freq_hz: float | None = Field(default=50.0, gt=0.0)
-    notch_harmonics: tuple[int, ...] = (1, 3)
+    notch_harmonics: tuple[int, ...] = Field(default=(1, 3), max_length=8)
     notch_method: NotchMethod = "harmonic"
-    bandpass_low_hz: float | None = Field(default=15.0, gt=0.0)
-    bandpass_high_hz: float | None = Field(default=180.0, gt=0.0)
+    bandpass_low_hz: float | None = Field(default=None, gt=0.0)
+    bandpass_high_hz: float | None = Field(default=None, gt=0.0)
     bandpass_order: int = Field(default=2, ge=1, le=8)
-    zero_phase: bool = True
+    zero_phase: bool = False
     normalization: NormalizationMode = "peak"
     agc_window_s: float = Field(default=0.05, gt=0.0, le=1.0)
 
@@ -69,7 +70,7 @@ class FilterParams(BaseModel):
 class SyntheticPresetParams(BaseModel):
     """Parameters for generating an on-demand synthetic gather via API."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     n_traces: int = Field(default=24, ge=4, le=96)
     near_offset_m: float = Field(default=2.0, ge=0.0)
@@ -82,9 +83,9 @@ class SyntheticPresetParams(BaseModel):
     add_mains_hum: bool = True
     mains_hum_ratio: float = Field(default=0.12, ge=0.0, le=1.0)
     apply_far_offset_attenuation: bool = True
-    velocities_m_s: list[float] | None = None
-    thicknesses_m: list[float] | None = None
-    dead_trace_indices: list[int] | None = None
+    velocities_m_s: list[float] | None = Field(default=None, max_length=10)
+    thicknesses_m: list[float] | None = Field(default=None, max_length=10)
+    dead_trace_indices: list[int] | None = Field(default=None, max_length=96)
     seed: int = Field(default=2026)
 
     @model_validator(mode="after")
@@ -113,15 +114,16 @@ class SyntheticPresetParams(BaseModel):
 class PickRequest(BaseModel):
     """Request contract for `POST /api/v1/pick` (JSON or multipart `options`)."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     source: DataSourceMode = "sample"
     sample_name: SampleDatasetName = "sample_refraction_24ch"
     wave_type: WaveType = "P"
+    picker_mode: PickerMode = "hybrid"
     synthetic: SyntheticPresetParams = Field(default_factory=SyntheticPresetParams)
     filters: FilterParams = Field(default_factory=FilterParams)
-    manual_overrides_ms: dict[int, float] = Field(default_factory=dict)
-    muted_traces: list[int] = Field(default_factory=list)
+    manual_overrides_ms: dict[int, float] = Field(default_factory=dict, max_length=4096)
+    muted_traces: list[int] = Field(default_factory=list, max_length=4096)
     include_waveforms: bool = False
 
 
@@ -170,14 +172,14 @@ class PickResponse(BaseModel):
 class SpectrumRequest(BaseModel):
     """Request contract for `POST /api/v1/spectrum`."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     source: DataSourceMode = "sample"
     sample_name: SampleDatasetName = "sample_refraction_24ch"
     wave_type: WaveType = "P"
     synthetic: SyntheticPresetParams = Field(default_factory=SyntheticPresetParams)
     filters: FilterParams = Field(default_factory=FilterParams)
-    trace_index: int = Field(default=0, ge=0)
+    trace_index: int = Field(default=0, ge=0, le=4095)
     max_freq_hz: float = Field(default=250.0, gt=10.0, le=5000.0)
 
 
@@ -203,11 +205,11 @@ class SpectrumResponse(BaseModel):
 class ModelRequest(BaseModel):
     """Request contract for `POST /api/v1/model` (refraction model + optional Vs30)."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
-    offsets_m: list[float] = Field(min_length=3)
-    pick_times_ms: list[float | None] = Field(min_length=3)
-    valid_mask: list[bool] | None = None
+    offsets_m: list[float] = Field(min_length=3, max_length=4096)
+    pick_times_ms: list[float | None] = Field(min_length=3, max_length=4096)
+    valid_mask: list[bool] | None = Field(default=None, max_length=4096)
     wave_type: WaveType = "P"
     n_layers: LayerCountMode = "auto"
     trigger_delay_s: float | None = Field(default=None, ge=0.0)
@@ -260,31 +262,40 @@ class Vs30Response(BaseModel):
 class ModelResponse(BaseModel):
     """Response payload for `POST /api/v1/model`."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
 
     wave_type: WaveType
     n_layers: int
     resolved_depth_m: float
     trigger_delay_s: float
-    crossover_distances_m: list[float]
-    offsets_m: list[float]
-    observed_times_ms: list[float]
-    predicted_times_ms: list[float]
-    layer_assignments: list[int]
+    crossover_distances_m: list[float] = Field(default_factory=list, max_length=8)
+    offsets_m: list[float] = Field(default_factory=list, max_length=4096)
+    observed_times_ms: list[float] = Field(default_factory=list, max_length=4096)
+    predicted_times_ms: list[float] = Field(default_factory=list, max_length=4096)
+    layer_assignments: list[int] = Field(default_factory=list, max_length=4096)
     rmse_ms: float
     mae_ms: float
     r_squared: float
     is_measured_vs: bool
     is_empirical_estimate: bool
-    layers: list[ModelLayerSchema]
+    layers: list[ModelLayerSchema] = Field(default_factory=list, max_length=32)
     vs30: Vs30Response | None
-    warnings: list[str]
+    warnings: list[str] = Field(default_factory=list, max_length=64)
+
+    @model_validator(mode="after")
+    def _validate_curve_lengths(self) -> ModelResponse:
+        lens = {len(self.offsets_m), len(self.observed_times_ms), len(self.predicted_times_ms)}
+        if (self.offsets_m or self.observed_times_ms or self.predicted_times_ms) and len(lens) > 1:
+            raise ValueError(
+                "offsets_m, observed_times_ms, and predicted_times_ms must have matching lengths."
+            )
+        return self
 
 
 class VsLayerInput(BaseModel):
     """Single shear-wave layer input for `/api/v1/report`."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     thickness_m: float | None = Field(default=None, gt=0.0)
     vs_m_s: float = Field(gt=0.0)
@@ -293,11 +304,11 @@ class VsLayerInput(BaseModel):
 class ReportRequest(BaseModel):
     """Request contract for `POST /api/v1/report` (TBDY 2018 JSON + Markdown report)."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
-    site_id: str | None = None
+    site_id: str | None = Field(default=None, max_length=128)
     vs30_m_s: float | None = Field(default=None, gt=0.0)
-    layers: list[VsLayerInput] | None = None
+    layers: list[VsLayerInput] | None = Field(default=None, max_length=32)
     resolved_depth_m: float = Field(default=30.0, ge=0.0)
     is_measured_vs: bool = True
     is_empirical_estimate: bool = False
@@ -322,19 +333,19 @@ class ReportResponse(BaseModel):
 class PDFReportRequest(BaseModel):
     """Request contract for `POST /api/v1/report/pdf` (printable 1-2 page engineering PDF)."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
-    site_id: str = "SITE-01"
-    source_name: str = "seismic_gather"
+    site_id: str = Field(default="SITE-01", max_length=128)
+    source_name: str = Field(default="seismic_gather", max_length=256)
     wave_type: WaveType = "P"
     lang: Literal["en", "tr"] = "en"
-    n_traces: int = Field(default=0, ge=0)
-    n_picked: int = Field(default=0, ge=0)
-    dead_channels: list[int] = Field(default_factory=list)
-    muted_channels: list[int] = Field(default_factory=list)
-    manual_overrides_count: int = Field(default=0, ge=0)
-    xai_summary: str = ""
+    n_traces: int = Field(default=0, ge=0, le=4096)
+    n_picked: int = Field(default=0, ge=0, le=4096)
+    dead_channels: list[int] = Field(default_factory=list, max_length=4096)
+    muted_channels: list[int] = Field(default_factory=list, max_length=4096)
+    manual_overrides_count: int = Field(default=0, ge=0, le=4096)
+    xai_summary: str = Field(default="", max_length=4000)
     model: ModelResponse | None = None
     tbdy_report: TBDY2018Report | None = None
     special_conditions: SiteSpecialConditions = Field(default_factory=SiteSpecialConditions)
-    seismogram_png_b64: str | None = None
+    seismogram_png_b64: str | None = Field(default=None, max_length=10_000_000)
