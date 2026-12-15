@@ -68,17 +68,19 @@ def plot_seismic_gather(
 
     # 1. 2D Bipolar Seismic Density layer
     if cfg.view_mode in ("density", "hybrid"):
+        x_sort = np.argsort(x_coords, kind="mergesort")
+        clip_lbl = "soft clip" if cfg.soft_clip else f"p{cfg.clip_percentile:.0f}"
         fig.add_trace(
             go.Heatmap(
-                x=x_coords,
+                x=x_coords[x_sort],
                 y=t_view,
-                z=z_clipped.T,
+                z=z_clipped[x_sort].T,
                 colorscale="RdBu_r",
                 zmid=0.0,
                 zmin=-clip_val,
                 zmax=clip_val,
                 opacity=0.82 if cfg.view_mode == "hybrid" else 1.0,
-                colorbar=dict(title="Amp (p98)", len=0.65, y=0.5),
+                colorbar=dict(title=f"Amp ({clip_lbl})", len=0.65, y=0.5),
                 hovertemplate=(
                     f"{x_label}: %{{x:.1f}}<br>Time: %{{y:.1f}} ms"
                     "<br>Amp: %{z:.3f}<extra></extra>"
@@ -190,21 +192,22 @@ def plot_seismic_gather(
                 if not idxs:
                     continue
                 idx_arr = np.asarray(idxs, dtype=np.int64)
-                hover_text = [
-                    (
+                hover_text: list[str] = []
+                for i in idxs:
+                    snr_i = float(ensemble_result.local_snr_db[i])
+                    snr_str = f"{snr_i:.1f} dB" if np.isfinite(snr_i) else "N/A"
+                    hover_text.append(
                         f"Trace {i} | Pick: {ensemble_result.pick_times_s[i] * 1000.0:.2f} ms<br>"
                         f"Conf: {ensemble_result.confidence_scores[i]:.2f} ({level})<br>"
-                        f"SNR: {ensemble_result.local_snr_db[i]:.1f} dB | "
-                        f"Flag: {ensemble_result.flagged_reasons[i] or 'none'}"
+                        f"SNR: {snr_str} | Flag: {ensemble_result.flagged_reasons[i] or 'none'}"
                     )
-                    for i in idxs
-                ]
                 fig.add_trace(
                     go.Scatter(
                         x=x_coords[idx_arr],
                         y=ensemble_result.pick_times_s[idx_arr] * 1000.0,
                         mode="markers",
                         name=f"Hybrid ({level})",
+                        customdata=idx_arr.tolist(),
                         marker=dict(
                             color=CONFIDENCE_COLORS[level],
                             size=9,
@@ -232,6 +235,7 @@ def plot_seismic_gather(
                     y=np.full(f_arr.size, t_min_ms + 0.02 * (t_max_ms - t_min_ms)),
                     mode="markers",
                     name="Dead / Corrupted Channel",
+                    customdata=f_arr.tolist(),
                     marker=dict(symbol="x", size=11, color="#dc2626", line=dict(width=2)),
                     text=[f"Trace {i}: {lbl}" for i, lbl in zip(faulty, f_labels, strict=True)],
                     hovertemplate="%{text}<extra></extra>",
@@ -247,6 +251,7 @@ def plot_seismic_gather(
                     y=[float(manual_overrides_ms[i]) for i in ov_indices],
                     mode="markers",
                     name="Manual HIL Override",
+                    customdata=ov_indices,
                     marker=dict(
                         symbol="star",
                         size=12,

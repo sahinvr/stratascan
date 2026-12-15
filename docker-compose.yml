@@ -3,6 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      target: api
     command: ["uvicorn", "stratascan.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
     ports:
       - "8000:8000"
@@ -29,6 +30,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      target: ui
     command:
       [
         "streamlit",
@@ -43,6 +45,18 @@ services:
       - "8501:8501"
     environment:
       STRATASCAN_API_URL: http://api:8000
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; raise SystemExit(0 if urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3).status == 200 else 1)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     depends_on:
       api:
         condition: service_healthy

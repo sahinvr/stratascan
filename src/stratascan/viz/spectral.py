@@ -42,7 +42,7 @@ def compute_average_fft_spectrum(
     valid_mask: NDArray[np.bool_] | None = None,
     max_freq_hz: float | None = None,
 ) -> AverageSpectrumResult:
-    """Compute Hann-windowed gather-averaged FFT amplitude and power (dB) spectra.
+    """Compute Tukey (alpha=0.10)-windowed gather-averaged FFT amplitude and power (dB) spectra.
 
     Dead/flat traces and traces excluded by `valid_mask` are omitted from the average.
     Power spectra are normalized independently to 0 dB peak so spectral shaping
@@ -72,7 +72,7 @@ def compute_average_fft_spectrum(
     window = np.asarray(signal.windows.tukey(n_samples, alpha=0.10), dtype=np.float64)
     win_norm = float(np.sum(window))
 
-    # Remove per-trace mean before Hann windowing so DC does not leak into low bins
+    # Remove per-trace mean before Tukey (alpha=0.10) windowing so DC does not leak into low bins
     raw_sel = raw[selected] - np.mean(raw[selected], axis=1, keepdims=True)
     proc_sel = proc[selected] - np.mean(proc[selected], axis=1, keepdims=True)
 

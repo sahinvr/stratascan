@@ -12,6 +12,7 @@ import base64
 import hashlib
 import json
 import math
+import time
 from typing import Any, Literal, cast
 
 import numpy as np
@@ -23,7 +24,7 @@ from stratascan.io.reader import GatherFormat, SeismicGather, TraceMetadata
 from stratascan.modeling.refraction import RefractionModel, VelocityLayer, WaveType
 from stratascan.modeling.vs30 import ExtrapolationMethod, Vs30Result
 from stratascan.picking.base import PickResult
-from stratascan.picking.ensemble import ConfidenceLevel, EnsemblePickResult
+from stratascan.picking.ensemble import ConfidenceLevel, EnsemblePickResult, PickerMode
 from stratascan.picking.ml_picker import MLPickResult
 from stratascan.picking.physics_filter import PhysicsFilterResult
 from stratascan.preprocessing.filters import ChannelQCReport
@@ -52,6 +53,7 @@ from stratascan.viz.seismic_plots import (
     plot_tx_and_velocity_model,
 )
 from stratascan.viz.spectral import AverageSpectrumResult
+from stratascan.viz.static_plots import _resolve_x_axis
 
 PresetId = Literal["sample", "real_field", "urban", "sh"]
 
@@ -356,9 +358,35 @@ def _init_session_state() -> None:
             st.session_state[k] = v
 
 
+def _clear_hil_widget_keys() -> None:
+    """Clear per-trace HIL widget keys so checkboxes/inputs reset cleanly on Reset or switch."""
+    for key in [k for k in st.session_state if str(k).startswith(("hil_mute_", "hil_num_"))]:
+        del st.session_state[key]
+
+
+def _clear_condition_and_empirical_keys() -> None:
+    """Reset dataset-scoped TBDY special condition & empirical keys on dataset switch."""
+    cond_keys = [
+        "allow_empirical_vs",
+        "empirical_vp_vs_ratio",
+        "cond_liq",
+        "cond_col",
+        "cond_peat",
+        "cond_pi50",
+        "cond_soft35",
+        "cond_soft35_cu",
+        "cond_ze_thick",
+        "cond_ze_pi",
+        "cond_ze_w",
+        "cond_ze_cu",
+    ]
+    for key in cond_keys:
+        st.session_state.pop(key, None)
+
+
 def _handle_plotly_selection(
     event: Any,
-    offsets_m: list[float | None],
+    trace_x_coords: list[float],
 ) -> None:
     """Sync `selected_trace` when user clicks a pick marker on the seismogram."""
     if event is None:
@@ -369,22 +397,57 @@ def _handle_plotly_selection(
     points = selection.get("points", []) if isinstance(selection, dict) else []
     if not points:
         return
-    pt_x = points[0].get("x")
-    if pt_x is None:
+    pt = points[0]
+    cd = pt.get("customdata")
+    if cd is not None:
+        try:
+            idx = int(cd[0] if isinstance(cd, (list, tuple)) else cd)
+            if 0 <= idx < len(trace_x_coords):
+                if st.session_state["selected_trace"] != idx:
+                    st.session_state["selected_trace"] = idx
+                    st.rerun()
+                return
+        except (TypeError, ValueError):
+            pass
+
+    pt_x = pt.get("x")
+    if pt_x is None or not trace_x_coords:
         return
     try:
         target_x = float(pt_x)
     except (TypeError, ValueError):
         return
 
-    coords = [
-        float(off) if off is not None else float(i + 1)
-        for i, off in enumerate(offsets_m)
-    ]
-    nearest_idx = int(np.argmin(np.abs(np.asarray(coords) - target_x)))
+    nearest_idx = int(np.argmin(np.abs(np.asarray(trace_x_coords, dtype=np.float64) - target_x)))
     if st.session_state["selected_trace"] != nearest_idx:
         st.session_state["selected_trace"] = nearest_idx
         st.rerun()
+
+
+def _check_api_health_cached(client: StrataScanAPIClient) -> tuple[bool, bool]:
+    """Query `/health` with a 15-second TTL in session_state while API is healthy."""
+    now = time.monotonic()
+    cached_url = st.session_state.get("health_cache_url")
+    cached_ts = float(st.session_state.get("health_cache_ts", 0.0))
+    cached_val = st.session_state.get("health_cache_val")
+    if (
+        isinstance(cached_val, tuple)
+        and len(cached_val) == 2
+        and cached_val[0] is True
+        and cached_url == client.base_url
+        and (now - cached_ts) < 15.0
+    ):
+        return bool(cached_val[0]), bool(cached_val[1])
+
+    try:
+        health = client.health()
+        res = (health.get("status") == "ok", bool(health.get("model_loaded", False)))
+    except (APIConnectionError, APIRequestError):
+        res = (False, False)
+    st.session_state["health_cache_url"] = client.base_url
+    st.session_state["health_cache_ts"] = now
+    st.session_state["health_cache_val"] = res
+    return res
 
 
 def main() -> None:
@@ -400,15 +463,8 @@ def main() -> None:
     client = StrataScanAPIClient()
     lang: Language = cast(Language, st.session_state["lang"])
 
-    # Check FastAPI health without crashing on offline server
-    api_online = False
-    model_loaded = False
-    try:
-        health = client.health()
-        api_online = health.get("status") == "ok"
-        model_loaded = bool(health.get("model_loaded", False))
-    except (APIConnectionError, APIRequestError):
-        api_online = False
+    # Check FastAPI health (cached 15s when online) without crashing on offline server
+    api_online, model_loaded = _check_api_health_cached(client)
 
     # --- Sidebar: 4 One-Click Demo Scenarios + Input + Filters + Display ---
     with st.sidebar:
@@ -496,12 +552,27 @@ def main() -> None:
             key=f"wave_type_{source_signature}",
         )
 
-        # Reset HIL edits when switching datasets
+        # Reset HIL edits & dataset-scoped conditions when switching datasets
         if st.session_state["active_source_key"] != source_signature:
             st.session_state["active_source_key"] = source_signature
             st.session_state["manual_overrides_ms"] = {}
             st.session_state["muted_traces"] = []
             st.session_state["selected_trace"] = 0
+            _clear_hil_widget_keys()
+            _clear_condition_and_empirical_keys()
+
+        picker_mode_map: dict[PickerMode, str] = {
+            "hybrid": t("picker_hybrid", lang),
+            "aic_physics": t("picker_aic_physics", lang),
+            "sta_lta_physics": t("picker_sta_lta_physics", lang),
+        }
+        picker_mode: PickerMode = st.selectbox(
+            t("picker_mode_label", lang),
+            options=list(picker_mode_map.keys()),
+            format_func=lambda k: picker_mode_map[k],
+            index=0,
+            key="picker_mode_select",
+        )
 
         st.divider()
         st.markdown(f"#### {t('sidebar_filters', lang)}")
@@ -529,11 +600,10 @@ def main() -> None:
         notch_freq_val: float | None = (
             50.0 if notch_choice == "50" else (60.0 if notch_choice == "60" else None)
         )
-        # Default to causal filtering on real field SEG-2 shots to eliminate zero-phase precursors
-        default_zp = source_signature != "preset:real_field"
+        # v0.3.0 defaults to causal Butterworth filtering across all datasets
         zero_phase_on = st.checkbox(
             t("zero_phase_label", lang),
-            value=default_zp,
+            value=False,
             key=f"zero_phase_{source_signature}",
         )
         agc_on = st.checkbox(t("agc_label", lang), value=False)
@@ -606,9 +676,14 @@ def main() -> None:
     muted: list[int] = sorted(set(st.session_state["muted_traces"]))
     has_hil_edits = bool(overrides or muted)
 
-    baseline_key = json.dumps([source_signature, wave_type, filters_dict], sort_keys=True)
+    baseline_key = json.dumps(
+        [source_signature, wave_type, picker_mode, filters_dict], sort_keys=True
+    )
     active_key = (
-        json.dumps([source_signature, wave_type, filters_dict, overrides, muted], sort_keys=True)
+        json.dumps(
+            [source_signature, wave_type, picker_mode, filters_dict, overrides, muted],
+            sort_keys=True,
+        )
         if has_hil_edits
         else baseline_key
     )
@@ -620,6 +695,7 @@ def main() -> None:
             base_req = {
                 **base_payload,
                 "wave_type": wave_type,
+                "picker_mode": picker_mode,
                 "filters": filters_dict,
                 "manual_overrides_ms": {},
                 "muted_traces": [],
@@ -641,6 +717,7 @@ def main() -> None:
                 act_req = {
                     **base_payload,
                     "wave_type": wave_type,
+                    "picker_mode": picker_mode,
                     "filters": filters_dict,
                     "manual_overrides_ms": {str(k): v for k, v in overrides.items()},
                     "muted_traces": muted,
@@ -654,7 +731,7 @@ def main() -> None:
                 pick_cache.set(active_key, active_cached)
             active_pick = active_cached
     except (APIConnectionError, APIRequestError) as exc:
-        st.error(f"API error during picking: {exc}")
+        st.error(t("err_api_pick", lang, err=exc))
         st.stop()
 
     # Render live Command Header now that dataset metadata is known
@@ -775,7 +852,7 @@ def main() -> None:
             err_res: tuple[dict[str, Any] | None, dict[str, Any] | None, str | None] = (
                 None,
                 None,
-                "At least 3 valid picks are required for refraction modeling.",
+                t("err_min_picks", lang),
             )
             model_report_cache.set(mr_key, err_res)
             return err_res
@@ -818,7 +895,7 @@ def main() -> None:
                 )
             except (APIConnectionError, APIRequestError) as exc:
                 rep_resp = None
-                rep_err = f"TBDY 2018 report error: {exc}"
+                rep_err = t("err_api_report", lang, err=exc)
         res_tuple = (m_resp, rep_resp, rep_err)
         model_report_cache.set(mr_key, res_tuple)
         return res_tuple
@@ -840,12 +917,14 @@ def main() -> None:
     # Dynamic tab labels embedding live status badges (no extra vertical pipeline chrome)
     picked_cnt = sum(1 for p in active_pick["picks"] if p.get("final_pick_ms") is not None)
     notch_badge = (
-        f"{int(notch_freq_val)} Hz ✓" if notch_freq_val is not None else "Notch —"
+        f"{int(notch_freq_val)} Hz ✓"
+        if notch_freq_val is not None
+        else t("notch_badge_off", lang)
     )
     if current_report is not None:
         tbdy_badge_lbl = str(current_report["report"]["classification"]["soil_class"])
     elif wave_type == "P":
-        tbdy_badge_lbl = "Vp Only"
+        tbdy_badge_lbl = t("vp_only_badge", lang)
     else:
         tbdy_badge_lbl = "—"
 
@@ -860,6 +939,7 @@ def main() -> None:
 
     gather_proc, ens_proc = _adapt_pick_response_for_viz(active_pick, use_raw=False)
     gather_raw, _ = _adapt_pick_response_for_viz(active_pick, use_raw=True)
+    trace_x_coords = _resolve_x_axis(gather_proc)[0].tolist()
     disp_cfg = SeismicDisplayConfig(
         view_mode=view_mode,
         gain=float(gain_val),
@@ -902,6 +982,7 @@ def main() -> None:
         ):
             st.session_state["manual_overrides_ms"] = {}
             st.session_state["muted_traces"] = []
+            _clear_hil_widget_keys()
             st.rerun()
 
         compare_opts = ["processed", "raw", "side"]
@@ -948,7 +1029,7 @@ def main() -> None:
                 selection_mode="points",
                 key="seismogram_proc_side",
             )
-            _handle_plotly_selection(sel_event, active_pick["offsets_m"])
+            _handle_plotly_selection(sel_event, trace_x_coords)
         elif compare_mode == "raw":
             raw_cfg = SeismicDisplayConfig(
                 view_mode=view_mode,
@@ -972,7 +1053,7 @@ def main() -> None:
                 selection_mode="points",
                 key="seismogram_raw_full",
             )
-            _handle_plotly_selection(sel_event, active_pick["offsets_m"])
+            _handle_plotly_selection(sel_event, trace_x_coords)
         else:
             sel_event = st.plotly_chart(
                 plot_seismic_gather(
@@ -986,7 +1067,7 @@ def main() -> None:
                 selection_mode="points",
                 key="seismogram_proc_full",
             )
-            _handle_plotly_selection(sel_event, active_pick["offsets_m"])
+            _handle_plotly_selection(sel_event, trace_x_coords)
 
         # --- Quick Trace Inspector & HIL Correction ---
         st.markdown(f"#### {t('hil_inspector', lang)}")
@@ -1039,7 +1120,7 @@ def main() -> None:
         cur_item = active_pick["picks"][sel_idx]
         m1, m2, m3, m4, m5 = st.columns(5)
         m1.metric(
-            "Hybrid Pick",
+            t("metric_hybrid_pick", lang),
             f"{cur_item['final_pick_ms']:.2f} ms" if cur_item["final_pick_ms"] is not None else "—",
         )
         m2.metric(
@@ -1051,11 +1132,11 @@ def main() -> None:
             f"{cur_item['aic_ms']:.2f} ms" if cur_item["aic_ms"] is not None else "—",
         )
         m4.metric(
-            "Confidence",
+            t("metric_confidence", lang),
             f"{cur_item['confidence_score']:.2f} ({cur_item['confidence_level']})",
         )
         m5.metric(
-            "Local SNR",
+            t("metric_local_snr", lang),
             f"{cur_item['local_snr_db']:.1f} dB" if cur_item["local_snr_db"] is not None else "—",
         )
 
@@ -1102,7 +1183,7 @@ def main() -> None:
     # =========================================================================
     with tab2:
         sel_idx_t2 = int(st.session_state["selected_trace"])
-        spec_key = json.dumps([source_signature, filters_dict, sel_idx_t2], sort_keys=True)
+        spec_key = json.dumps([source_signature, wave_type, filters_dict], sort_keys=True)
         spectrum_cache = cast(
             BoundedLRUCache[str, dict[str, Any]], st.session_state["spectrum_cache"]
         )
@@ -1111,8 +1192,9 @@ def main() -> None:
             if spec_resp is None:
                 spec_req = {
                     **base_payload,
+                    "wave_type": wave_type,
                     "filters": filters_dict,
-                    "trace_index": sel_idx_t2,
+                    "trace_index": 0,
                     "max_freq_hz": 250.0,
                 }
                 spec_resp = client.spectrum(
@@ -1122,7 +1204,7 @@ def main() -> None:
                 )
                 spectrum_cache.set(spec_key, spec_resp)
         except (APIConnectionError, APIRequestError) as exc:
-            st.error(f"Spectrum API error: {exc}")
+            st.error(t("err_api_spectrum", lang, err=exc))
             spec_resp = None
 
         xai_summary = build_xai_picking_summary(
@@ -1385,14 +1467,14 @@ def main() -> None:
                         "tbdy_report": (
                             current_report["report"] if current_report is not None else None
                         ),
-                        "special_conditions": special_conds,
+                        "special_conditions": special_conds if current_report is not None else {},
                         "seismogram_png_b64": base64.b64encode(png_bytes).decode("ascii"),
                     }
                     pdf_bytes = client.report_pdf(pdf_payload)
                     pdf_cache.set(pdf_cache_key, pdf_bytes)
                 except (APIConnectionError, APIRequestError) as exc:
                     pdf_bytes = None
-                    pdf_err_msg = f"PDF export API error: {exc}"
+                    pdf_err_msg = t("err_api_pdf", lang, err=exc)
 
         if pdf_err_msg is not None:
             st.error(pdf_err_msg)

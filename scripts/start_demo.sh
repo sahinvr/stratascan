@@ -12,16 +12,37 @@ UI_PORT="${PORT:-7860}"
 uvicorn stratascan.api.main:app --host 127.0.0.1 --port 8000 --log-level info &
 API_PID=$!
 UI_PID=""
+STOP_REQUESTED=0
+
+terminate_pid() {
+  local pid="$1"
+  if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
+    kill -TERM "${pid}" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      if ! kill -0 "${pid}" 2>/dev/null; then
+        wait "${pid}" 2>/dev/null || true
+        return 0
+      fi
+      sleep 0.5
+    done
+    kill -KILL "${pid}" 2>/dev/null || true
+    wait "${pid}" 2>/dev/null || true
+  fi
+}
 
 cleanup() {
-  for pid in "${UI_PID}" "${API_PID}"; do
-    if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
-      kill "${pid}" 2>/dev/null || true
-      wait "${pid}" 2>/dev/null || true
-    fi
-  done
+  terminate_pid "${UI_PID}"
+  terminate_pid "${API_PID}"
 }
-trap cleanup EXIT INT TERM
+
+on_signal() {
+  STOP_REQUESTED=1
+  cleanup
+  exit 0
+}
+
+trap on_signal INT TERM
+trap cleanup EXIT
 
 echo "Waiting for StrataScan FastAPI on http://127.0.0.1:8000/health ..."
 API_PID="${API_PID}" python - <<'PY'
@@ -60,10 +81,12 @@ streamlit run src/stratascan/ui/app.py \
   --browser.gatherUsageStats=false &
 UI_PID=$!
 
-# Monitor both processes; if either exits, terminate the other cleanly
-while kill -0 "${API_PID}" 2>/dev/null && kill -0 "${UI_PID}" 2>/dev/null; do
-  sleep 2
-done
+# Reap whichever child exits first (requires Bash >= 4.3, provided in container base image)
+wait -n "${API_PID}" "${UI_PID}"
+EXIT_CODE=$?
+if [[ "${STOP_REQUESTED}" -eq 1 ]]; then
+  exit 0
+fi
 
-echo "ERROR: A StrataScan process exited unexpectedly; shutting down." >&2
+echo "ERROR: A StrataScan process exited unexpectedly (code=${EXIT_CODE}); shutting down." >&2
 exit 1

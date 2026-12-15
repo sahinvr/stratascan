@@ -533,3 +533,40 @@ def test_static_plots_decoupled_from_plotly_and_pdf_hardening(
     assert "CLIENT-SUPPLIED (UNVERIFIED MODEL)" in joined
     assert "MANDATORY SITE-SPECIFIC STUDY (ZF)" in joined
     assert "Shallow profile (>5 m" in joined
+
+
+def test_plotly_gather_sorts_split_spread_heatmap_and_emits_customdata() -> None:
+    """Split-spread Plotly heatmap must sort x ascending and scatter markers carry customdata."""
+    from stratascan.io.reader import SeismicGather, TraceMetadata
+    from stratascan.io.synthetic import SyntheticConfig, generate_synthetic_gather
+    from stratascan.picking.ensemble import pick_gather_ensemble
+
+    syn = generate_synthetic_gather(SyntheticConfig(n_traces=12, seed=42)).gather
+    # Construct unsorted split-spread signed offsets via trace metadata
+    unsigned = np.array([10.0, 6.0, 2.0, 4.0, 8.0, 12.0, 12.0, 8.0, 4.0, 2.0, 6.0, 10.0])
+    signed_rx = np.array([10.0, 6.0, 2.0, -4.0, -8.0, -12.0, 12.0, 8.0, 4.0, -2.0, -6.0, -10.0])
+    meta = tuple(
+        TraceMetadata(
+            channel_index=i,
+            channel_number=i + 1,
+            offset_m=float(unsigned[i]),
+            source_x_m=0.0,
+            receiver_x_m=float(signed_rx[i]),
+        )
+        for i in range(12)
+    )
+    split_gather = SeismicGather(
+        traces=syn.traces[:12],
+        sampling_rate_hz=syn.sampling_rate_hz,
+        offsets_m=unsigned,
+        trace_metadata=meta,
+        source_path=None,
+        file_format="SYNTHETIC",
+    )
+    ens = pick_gather_ensemble(split_gather)
+    fig = plot_seismic_gather(split_gather, ensemble_result=ens)
+    heatmap = next(tr for tr in fig.data if tr.type == "heatmap")
+    hx = np.asarray(heatmap.x, dtype=np.float64)
+    assert np.all(np.diff(hx) > 0), f"Heatmap x must be strictly sorted, got {hx}"
+    scatter_with_cd = [tr for tr in fig.data if getattr(tr, "customdata", None) is not None]
+    assert len(scatter_with_cd) >= 1

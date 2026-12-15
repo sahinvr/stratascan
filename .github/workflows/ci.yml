@@ -35,8 +35,10 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[ml,api,viz,ui,dev]"
 
-      - name: Run Ruff lint checks
-        run: ruff check .
+      - name: Run Ruff lint & shell syntax checks
+        run: |
+          ruff check .
+          bash -n scripts/start_demo.sh
 
       - name: Run MyPy strict type checking
         run: mypy --python-version ${{ matrix.python-version }} src/
@@ -149,35 +151,52 @@ jobs:
               assert n_picked > 0, f"Expected picked traces, got keys={list(result.keys())}"
               print("POST /api/v1/pick:", n_picked, "traces picked")
 
+          model_req = json.dumps({
+              "wave_type": "SH",
+              "offsets_m": [2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0],
+              "pick_times_ms": [12.0, 24.0, 36.0, 46.0, 54.0, 62.0, 70.0, 78.0],
+              "n_layers": 2,
+              "trigger_delay_s": 0.0,
+          }).encode("utf-8")
+          m_req = urllib.request.Request(
+              "http://127.0.0.1:18000/api/v1/model",
+              data=model_req,
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          with urllib.request.urlopen(m_req, timeout=15) as resp:
+              assert resp.status == 200
+              model_resp = json.loads(resp.read().decode("utf-8"))
+
+          rep_req_payload = json.dumps({
+              "site_id": "CI-SMOKE-SH",
+              "layers": [
+                  {"thickness_m": ly["thickness_m"], "vs_m_s": ly["vs_m_s"]}
+                  for ly in model_resp["layers"]
+                  if ly.get("vs_m_s") is not None
+              ],
+              "is_measured_vs": True,
+              "is_empirical_estimate": False,
+          }).encode("utf-8")
+          rep_req = urllib.request.Request(
+              "http://127.0.0.1:18000/api/v1/report",
+              data=rep_req_payload,
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          with urllib.request.urlopen(rep_req, timeout=15) as resp:
+              assert resp.status == 200
+              rep_resp = json.loads(resp.read().decode("utf-8"))
+
           pdf_payload = json.dumps({
-              "model_response": {
-                  "wave_type": "SH",
-                  "layers": [
-                      {"layer_index": 1, "velocity_m_s": 135.0, "thickness_m": 8.0, "intercept_time_s": 0.0, "crossover_offset_m": None},
-                      {"layer_index": 2, "velocity_m_s": 220.0, "thickness_m": None, "intercept_time_s": 0.09, "crossover_offset_m": 31.0},
-                  ],
-                  "trigger_delay_s": 0.0,
-                  "rmse_ms": 1.1,
-                  "vs30": {
-                      "vs30_m_s": 162.4,
-                      "target_depth_m": 30.0,
-                      "resolved_depth_m": 8.0,
-                      "extrapolated": True,
-                      "extrapolated_thickness_m": 22.0,
-                      "extrapolation_method": "bottom_layer_extension",
-                      "is_measured_vs": True,
-                      "is_empirical_estimate": False,
-                      "warnings": [],
-                  },
-                  "tbdy2018": {
-                      "soil_class": "ZE",
-                      "description_tr": "Zemin Sinifi ZE",
-                      "description_en": "Site Class ZE",
-                      "compliance_status": "soft_soil_site_specific_required",
-                      "warnings": [],
-                  },
-              },
+              "site_id": "CI-SMOKE-SH",
+              "source_name": "ci_smoke.sg2",
+              "wave_type": "SH",
               "lang": "en",
+              "n_traces": 8,
+              "n_picked": 8,
+              "model": model_resp,
+              "tbdy_report": rep_resp["report"],
           }).encode("utf-8")
           pdf_req = urllib.request.Request(
               "http://127.0.0.1:18000/api/v1/report/pdf",
@@ -189,6 +208,7 @@ jobs:
               assert resp.status == 200
               pdf_bytes = resp.read()
               assert pdf_bytes.startswith(b"%PDF-"), "Expected valid PDF bytes"
+              assert len(pdf_bytes) > 20_000, f"Unexpectedly small PDF: {len(pdf_bytes)} bytes"
               print("POST /api/v1/report/pdf:", len(pdf_bytes), "bytes")
           PY
 
