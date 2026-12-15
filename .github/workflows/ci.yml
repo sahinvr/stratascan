@@ -39,7 +39,7 @@ jobs:
         run: ruff check .
 
       - name: Run MyPy strict type checking
-        run: mypy src/
+        run: mypy --python-version ${{ matrix.python-version }} src/
 
       - name: Run Pytest suite with >=80% coverage gate
         run: pytest -v --cov=stratascan --cov-fail-under=80 --cov-report=term-missing
