@@ -17,16 +17,22 @@ from stratascan.preprocessing.filters import (
     notch_filter,
     preprocess_gather,
 )
+from stratascan.preprocessing.polarity import (
+    PolarityStackResult,
+    combine_sh_polarity_gathers,
+)
 
 __all__ = [
     "ChannelQCReport",
     "DetrendMode",
     "NormalizationMode",
     "NotchMethod",
+    "PolarityStackResult",
     "PreprocessedGather",
     "PreprocessingConfig",
     "apply_agc",
     "bandpass_filter",
+    "combine_sh_polarity_gathers",
     "detect_faulty_channels",
     "detrend_traces",
     "normalize_peak",

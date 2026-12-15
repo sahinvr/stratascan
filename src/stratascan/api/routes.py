@@ -73,6 +73,7 @@ from stratascan.modeling.vs30 import (
 from stratascan.picking.ensemble import EnsembleConfig, pick_gather_ensemble
 from stratascan.picking.ml_picker import LightGBMFirstBreakPicker
 from stratascan.preprocessing.filters import PreprocessingConfig, preprocess_gather
+from stratascan.preprocessing.polarity import combine_sh_polarity_gathers
 from stratascan.standards.tbdy2018 import (
     TBDY2018Report,
     build_tbdy2018_report,
@@ -584,6 +585,121 @@ async def pick_first_breaks(request: Request) -> PickResponse:
         dead_trace_indices=list(ens_res.qc.dead_indices),
         corrupted_trace_indices=list(ens_res.qc.corrupted_indices),
         muted_trace_indices=sorted(muted_set),
+        picks=items,
+        warnings=list(gather.warnings),
+        raw_traces=raw_traces_out,
+        processed_traces=proc_traces_out,
+        ml_probabilities=ml_probs_out,
+    )
+
+
+@router.post("/api/v1/pick/sh-polarity", response_model=PickResponse, tags=["picking"])
+async def pick_sh_polarity_pair(request: Request) -> PickResponse:
+    """Combine opposite-polarity SH blows (`file_pos`, `file_neg`) via `(S+ - S-)/2` and pick."""
+    settings = cast(Settings, request.app.state.settings)
+    form = await request.form()
+    try:
+        file_pos = form.get("file_pos")
+        file_neg = form.get("file_neg")
+        if not isinstance(file_pos, UploadFile) or not isinstance(file_neg, UploadFile):
+            raise HTTPException(
+                status_code=422,
+                detail="Both multipart fields 'file_pos' (S+) and 'file_neg' (S-) are required.",
+            )
+        raw_options = form.get("options")
+        if isinstance(raw_options, str) and raw_options.strip():
+            try:
+                opts_payload = _parse_json_strict(raw_options)
+                opts = PickRequest.model_validate({**opts_payload, "wave_type": "SH"})
+            except (json.JSONDecodeError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=422, detail=f"Invalid options JSON: {exc}"
+                ) from exc
+            except ValidationError as exc:
+                raise HTTPException(status_code=422, detail=exc.errors()) from exc
+        else:
+            opts = PickRequest(wave_type="SH")
+
+        gather_pos, name_pos = await _read_uploaded_gather(file_pos, settings)
+        gather_neg, name_neg = await _read_uploaded_gather(file_neg, settings)
+    finally:
+        await form.close()
+
+    stack_res = await run_in_threadpool(combine_sh_polarity_gathers, gather_pos, gather_neg)
+    gather = stack_res.sh_gather
+    source_name = f"{name_pos} - {name_neg}"[:128]
+
+    ml_pickers = cast(
+        dict[str, LightGBMFirstBreakPicker],
+        getattr(request.app.state, "ml_pickers", {}) or {},
+    )
+    picker: LightGBMFirstBreakPicker | None = None
+    if opts.picker_mode == "hybrid":
+        picker = ml_pickers.get("SH")
+        if picker is None:
+            raise HTTPException(
+                status_code=503,
+                detail="LightGBM model artifact for wave_type=SH is not loaded.",
+            )
+
+    prep_cfg = _to_preprocessing_config(opts.filters, wave_type="SH")
+    ens_res = await run_in_threadpool(
+        pick_gather_ensemble,
+        gather,
+        config=EnsembleConfig(
+            prep_config=prep_cfg,
+            wave_type="SH",
+            picker_mode=opts.picker_mode,
+        ),
+        ml_picker=picker,
+    )
+
+    items: list[TracePickItem] = []
+    for i in range(gather.n_traces):
+        raw_final = float(ens_res.pick_times_s[i])
+        sta_t = float(ens_res.sta_lta_result.pick_times_s[i])
+        aic_t = float(ens_res.aic_result.pick_times_s[i])
+        ml_t = float(ens_res.ml_result.picks.pick_times_s[i])
+        items.append(
+            TracePickItem(
+                trace_index=i,
+                offset_m=_finite_or_none(float(gather.offsets_m[i])),
+                sta_lta_ms=(sta_t * 1000.0) if np.isfinite(sta_t) else None,
+                aic_ms=(aic_t * 1000.0) if np.isfinite(aic_t) else None,
+                ml_ms=(ml_t * 1000.0) if np.isfinite(ml_t) else None,
+                final_pick_ms=(raw_final * 1000.0) if np.isfinite(raw_final) else None,
+                confidence_score=float(ens_res.confidence_scores[i]),
+                confidence_level=ens_res.confidence_levels[i],
+                flagged_reason=ens_res.flagged_reasons[i],
+                local_snr_db=_finite_or_none(float(ens_res.local_snr_db[i])),
+                physics_residual_ms=_finite_or_none(float(ens_res.physics_residuals_ms[i])),
+            )
+        )
+
+    raw_traces_out: list[list[float]] | None = None
+    proc_traces_out: list[list[float]] | None = None
+    ml_probs_out: list[list[float]] | None = None
+    if opts.include_waveforms:
+        proc_arr = (
+            ens_res.processed_traces
+            if ens_res.processed_traces is not None
+            else gather.traces
+        )
+        raw_traces_out = np.round(gather.traces, 5).tolist()
+        proc_traces_out = np.round(proc_arr, 5).tolist()
+        ml_probs_out = np.round(ens_res.ml_result.probabilities, 4).tolist()
+
+    return PickResponse(
+        source_name=source_name,
+        file_format=gather.file_format,
+        n_traces=gather.n_traces,
+        n_samples=gather.n_samples,
+        sampling_rate_hz=gather.sampling_rate_hz,
+        start_time_s=gather.start_time_s,
+        offsets_m=[_finite_or_none(float(x)) for x in gather.offsets_m],
+        dead_trace_indices=list(ens_res.qc.dead_indices),
+        corrupted_trace_indices=list(ens_res.qc.corrupted_indices),
+        muted_trace_indices=[],
         picks=items,
         warnings=list(gather.warnings),
         raw_traces=raw_traces_out,
