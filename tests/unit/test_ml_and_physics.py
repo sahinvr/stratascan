@@ -570,3 +570,37 @@ def test_train_lightgbm_picker_smoke_and_load(tmp_path: Path) -> None:
     assert tuple(summary.feature_names) == FEATURE_NAMES
     reloaded = LightGBMFirstBreakPicker(MLPickerConfig(model_path=out_model, wave_type="P"))
     assert reloaded.model_path == out_model
+
+
+def test_v031_physics_lexsort_determinism_and_classical_ml_bypass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify G-01 deterministic symmetric tie-breaking and G-02 classical ML bypass."""
+    from stratascan.picking import ensemble as ens_mod
+
+    # G-01: Symmetric offsets produce bit-identical reference curves regardless of input permutation
+    offsets = np.array([2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0], dtype=np.float64)
+    picks = np.array([0.005, 0.010, 0.015, 0.020, 0.024, 0.028, 0.032, 0.036], dtype=np.float64)
+    res_fwd = filter_picks_physics(offsets, picks)
+    perm = np.array([7, 0, 6, 1, 5, 2, 4, 3])
+    res_perm = filter_picks_physics(offsets[perm], picks[perm])
+    inv_perm = np.argsort(perm)
+    np.testing.assert_allclose(
+        res_fwd.reference_curve_s, res_perm.reference_curve_s[inv_perm], atol=0.0
+    )
+
+    # G-02: Classical picker_modes must never instantiate or call LightGBM
+    def _boom(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("LightGBM must not be invoked in classical picker_mode")
+
+    monkeypatch.setattr(ens_mod, "LightGBMFirstBreakPicker", _boom)
+    syn = generate_synthetic_gather(SyntheticConfig(n_traces=12, seed=77))
+    for mode in ("aic_physics", "sta_lta_physics"):
+        out = pick_gather_ensemble(
+            syn.gather,
+            config=EnsembleConfig(picker_mode=mode),
+            ml_picker=None,
+        )
+        assert int(np.sum(out.valid_mask)) >= 10
+        assert not np.any(out.ml_result.picks.valid_mask)
+        assert all(r != "low_ml_confidence" for r in out.flagged_reasons)

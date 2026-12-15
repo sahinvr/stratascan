@@ -222,7 +222,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> JSONResponse:
         payload = ErrorResponse(
             error_code="unsupported_format",
-            message=str(exc),
+            message=_sanitize_error_message(str(exc)),
             request_id=_request_id_of(request),
         )
         return JSONResponse(status_code=400, content=payload.model_dump())
@@ -234,7 +234,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> JSONResponse:
         payload = ErrorResponse(
             error_code="seismic_validation_error",
-            message=str(exc),
+            message=_sanitize_error_message(str(exc)),
             request_id=_request_id_of(request),
         )
         return JSONResponse(status_code=400, content=payload.model_dump())
@@ -246,7 +246,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> JSONResponse:
         payload = ErrorResponse(
             error_code="seismic_io_error",
-            message=str(exc),
+            message=_sanitize_error_message(str(exc)),
             request_id=_request_id_of(request),
         )
         return JSONResponse(status_code=400, content=payload.model_dump())

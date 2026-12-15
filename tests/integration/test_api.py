@@ -888,3 +888,52 @@ def test_v030_pdf_corrupt_png_and_tampered_model_guards(client: TestClient) -> N
     )
     assert resp_standalone_pdf.status_code == 200
     assert resp_standalone_pdf.content[:5] == b"%PDF-"
+
+
+def test_v031_classical_mode_without_ml_and_io_path_sanitization(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify G-02 classical HTTP 200 without ML models and G-03 I/O error path redaction."""
+    from stratascan.api import routes
+    from stratascan.io.reader import SeismicIOError, SeismicValidationError
+
+    # G-02: aic_physics and sta_lta_physics succeed (200) even when ml_pickers is empty
+    orig_pickers = dict(getattr(client.app.state, "ml_pickers", {}))
+    try:
+        client.app.state.ml_pickers = {}
+        for mode in ("aic_physics", "sta_lta_physics"):
+            resp_ok = client.post(
+                "/api/v1/pick",
+                json={"source": "sample", "picker_mode": mode},
+            )
+            assert resp_ok.status_code == 200
+            body = resp_ok.json()
+            assert all(p["ml_ms"] is None for p in body["picks"])
+        # Hybrid still strictly returns 503 when ML model is absent
+        resp_503 = client.post(
+            "/api/v1/pick",
+            json={"source": "sample", "picker_mode": "hybrid"},
+        )
+        assert resp_503.status_code == 503
+    finally:
+        client.app.state.ml_pickers = orig_pickers
+
+    # G-03: SeismicIOError / SeismicValidationError must redact host filesystem paths
+    def _raise_io_leak(*_args: object, **_kwargs: object) -> object:
+        raise SeismicIOError("Corrupt SEG-Y at /tmp/secret_dir/internal_file.sgy")
+
+    monkeypatch.setattr(routes, "_load_gather_from_source", _raise_io_leak)
+    resp_io = client.post("/api/v1/pick", json={"source": "sample"})
+    assert resp_io.status_code == 400
+    assert "/tmp/secret_dir" not in resp_io.json()["message"]
+    assert "<path>" in resp_io.json()["message"]
+
+    def _raise_val_leak(*_args: object, **_kwargs: object) -> object:
+        raise SeismicValidationError("Bad header in /var/private/upload.dat")
+
+    monkeypatch.setattr(routes, "_load_gather_from_source", _raise_val_leak)
+    resp_val = client.post("/api/v1/pick", json={"source": "sample"})
+    assert resp_val.status_code == 400
+    assert "/var/private" not in resp_val.json()["message"]
+    assert "<path>" in resp_val.json()["message"]

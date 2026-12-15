@@ -470,12 +470,14 @@ async def pick_first_breaks(request: Request) -> PickResponse:
         dict[str, LightGBMFirstBreakPicker],
         getattr(request.app.state, "ml_pickers", {}) or {},
     )
-    picker = ml_pickers.get(opts.wave_type)
-    if picker is None:
-        raise HTTPException(
-            status_code=503,
-            detail=f"LightGBM model artifact for wave_type={opts.wave_type} is not loaded.",
-        )
+    picker: LightGBMFirstBreakPicker | None = None
+    if opts.picker_mode == "hybrid":
+        picker = ml_pickers.get(opts.wave_type)
+        if picker is None:
+            raise HTTPException(
+                status_code=503,
+                detail=f"LightGBM model artifact for wave_type={opts.wave_type} is not loaded.",
+            )
 
     # Validate muted_traces and manual_overrides_ms indices and bounds BEFORE picking
     muted_set: set[int] = set()

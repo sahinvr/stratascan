@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -45,7 +45,7 @@ from stratascan.picking.ml_picker import (
     MLPickerConfig,
     resolve_model_path,
 )
-from stratascan.picking.physics_filter import PhysicsFilterConfig, filter_picks_physics
+from stratascan.picking.physics_filter import PhysicsFilterConfig
 from stratascan.picking.sta_lta import STALTAConfig, pick_gather_sta_lta
 from stratascan.preprocessing.filters import PreprocessingConfig
 from stratascan.standards.tbdy2018 import classify_tbdy2018
@@ -394,19 +394,15 @@ def run_benchmark(
             aic_c = pick_gather_aic(prep_c.gather, config=aic_cfg, valid_mask=qc_mask)
             sta_zp = pick_gather_sta_lta(prep_z.gather, config=sta_cfg, valid_mask=qc_mask)
             aic_zp = pick_gather_aic(prep_z.gather, config=aic_cfg, valid_mask=qc_mask)
-            sta_phys = filter_picks_physics(
-                syn.gather.offsets_m,
-                sta_c.pick_times_s,
-                scores=sta_c.scores,
-                valid_mask=qc_mask,
-                config=phys_cfg,
+            sta_phys = pick_gather_ensemble(
+                syn.gather,
+                config=replace(ens_cfg, picker_mode="sta_lta_physics"),
+                ml_picker=None,
             )
-            aic_phys = filter_picks_physics(
-                syn.gather.offsets_m,
-                aic_c.pick_times_s,
-                scores=aic_c.scores,
-                valid_mask=qc_mask,
-                config=phys_cfg,
+            aic_phys = pick_gather_ensemble(
+                syn.gather,
+                config=replace(ens_cfg, picker_mode="aic_physics"),
+                ml_picker=None,
             )
             ml_res = ml_picker.pick_gather(
                 syn.gather,
@@ -428,14 +424,14 @@ def run_benchmark(
                     ("STA/LTA", sta_c.valid_mask[tr_idx], sta_c.pick_times_s[tr_idx]),
                     (
                         "STA/LTA+Physics",
-                        bool(qc_mask[tr_idx]) and np.isfinite(sta_phys.filtered_times_s[tr_idx]),
-                        sta_phys.filtered_times_s[tr_idx],
+                        sta_phys.valid_mask[tr_idx],
+                        sta_phys.pick_times_s[tr_idx],
                     ),
                     ("AIC", aic_c.valid_mask[tr_idx], aic_c.pick_times_s[tr_idx]),
                     (
                         "AIC+Physics",
-                        bool(qc_mask[tr_idx]) and np.isfinite(aic_phys.filtered_times_s[tr_idx]),
-                        aic_phys.filtered_times_s[tr_idx],
+                        aic_phys.valid_mask[tr_idx],
+                        aic_phys.pick_times_s[tr_idx],
                     ),
                     (
                         "LightGBM",
@@ -535,19 +531,15 @@ def _collect_picker_suite_rows(
             qc_mask = prep_c.qc.valid_mask
             sta_res = pick_gather_sta_lta(prep_c.gather, config=sta_cfg, valid_mask=qc_mask)
             aic_res = pick_gather_aic(prep_c.gather, config=aic_cfg, valid_mask=qc_mask)
-            sta_phys = filter_picks_physics(
-                syn.gather.offsets_m,
-                sta_res.pick_times_s,
-                scores=sta_res.scores,
-                valid_mask=qc_mask,
-                config=phys_cfg,
+            sta_phys = pick_gather_ensemble(
+                syn.gather,
+                config=replace(ens_cfg, picker_mode="sta_lta_physics"),
+                ml_picker=None,
             )
-            aic_phys = filter_picks_physics(
-                syn.gather.offsets_m,
-                aic_res.pick_times_s,
-                scores=aic_res.scores,
-                valid_mask=qc_mask,
-                config=phys_cfg,
+            aic_phys = pick_gather_ensemble(
+                syn.gather,
+                config=replace(ens_cfg, picker_mode="aic_physics"),
+                ml_picker=None,
             )
             ml_res = ml_picker.pick_gather(
                 syn.gather,
@@ -568,14 +560,14 @@ def _collect_picker_suite_rows(
                     ("STA/LTA", sta_res.valid_mask[tr_idx], sta_res.pick_times_s[tr_idx]),
                     (
                         "STA/LTA+Physics",
-                        bool(qc_mask[tr_idx]) and np.isfinite(sta_phys.filtered_times_s[tr_idx]),
-                        sta_phys.filtered_times_s[tr_idx],
+                        sta_phys.valid_mask[tr_idx],
+                        sta_phys.pick_times_s[tr_idx],
                     ),
                     ("AIC", aic_res.valid_mask[tr_idx], aic_res.pick_times_s[tr_idx]),
                     (
                         "AIC+Physics",
-                        bool(qc_mask[tr_idx]) and np.isfinite(aic_phys.filtered_times_s[tr_idx]),
-                        aic_phys.filtered_times_s[tr_idx],
+                        aic_phys.valid_mask[tr_idx],
+                        aic_phys.pick_times_s[tr_idx],
                     ),
                     (
                         "LightGBM",
@@ -1030,19 +1022,15 @@ def run_real_field_benchmark(
         qc_mask = prep_c.qc.valid_mask
         sta_res = pick_gather_sta_lta(prep_c.gather, config=sta_cfg, valid_mask=qc_mask)
         aic_res = pick_gather_aic(prep_c.gather, config=aic_cfg, valid_mask=qc_mask)
-        sta_phys = filter_picks_physics(
-            gather.offsets_m,
-            sta_res.pick_times_s,
-            scores=sta_res.scores,
-            valid_mask=qc_mask,
-            config=phys_cfg,
+        sta_phys = pick_gather_ensemble(
+            gather,
+            config=replace(ens_cfg, picker_mode="sta_lta_physics"),
+            ml_picker=None,
         )
-        aic_phys = filter_picks_physics(
-            gather.offsets_m,
-            aic_res.pick_times_s,
-            scores=aic_res.scores,
-            valid_mask=qc_mask,
-            config=phys_cfg,
+        aic_phys = pick_gather_ensemble(
+            gather,
+            config=replace(ens_cfg, picker_mode="aic_physics"),
+            ml_picker=None,
         )
         ml_res = ml_picker.pick_gather(
             gather,
@@ -1061,14 +1049,14 @@ def run_real_field_benchmark(
                 ("STA/LTA", sta_res.valid_mask[i], sta_res.pick_times_s[i]),
                 (
                     "STA/LTA+Physics",
-                    bool(qc_mask[i]) and np.isfinite(sta_phys.filtered_times_s[i]),
-                    sta_phys.filtered_times_s[i],
+                    sta_phys.valid_mask[i],
+                    sta_phys.pick_times_s[i],
                 ),
                 ("AIC", aic_res.valid_mask[i], aic_res.pick_times_s[i]),
                 (
                     "AIC+Physics",
-                    bool(qc_mask[i]) and np.isfinite(aic_phys.filtered_times_s[i]),
-                    aic_phys.filtered_times_s[i],
+                    aic_phys.valid_mask[i],
+                    aic_phys.pick_times_s[i],
                 ),
                 ("LightGBM", ml_res.picks.valid_mask[i], ml_res.picks.pick_times_s[i]),
                 ("Hybrid+Physics", ens_res.valid_mask[i], ens_res.pick_times_s[i]),
@@ -1082,7 +1070,6 @@ def run_real_field_benchmark(
         picker_rows = [
             _evaluate_errors(shot_name, m, shot_errs[m], n_gt) for m in METHODS
         ]
-        aic_phys_valid = qc_mask & np.isfinite(aic_phys.filtered_times_s)
 
         models: list[RefractionModelSummary] = []
         for delay_label, delay_val in (("t0=0", 0.0), ("t0=auto", None)):
@@ -1096,8 +1083,8 @@ def run_real_field_benchmark(
                     "AIC+Physics",
                     delay_label,
                     gather.offsets_m,
-                    aic_phys.filtered_times_s,
-                    aic_phys_valid,
+                    aic_phys.pick_times_s,
+                    aic_phys.valid_mask,
                     delay_val,
                 )
             )
@@ -1316,7 +1303,7 @@ def main() -> None:
     )
 
     print(
-        f"\nStrataScan v0.3.0 Fair Benchmark "
+        f"\nStrataScan v0.3.1 Fair Benchmark "
         f"(gathers/bucket={args.gathers_per_bucket}, test_seed={args.seed}, "
         f"p_model={p_model.name}, sh_model={sh_model.name})\n"
     )

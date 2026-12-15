@@ -365,3 +365,43 @@ def test_v02_ui_localization_and_app_helpers() -> None:
     g_out, ens_out = _adapt_pick_response_for_viz(mock_pick_resp, use_raw=False)
     assert g_out.start_time_s == pytest.approx(0.050)
     assert list(ens_out.pick_samples) == [10, 20]
+
+
+def test_v031_xai_domain_gap_advisory_threshold() -> None:
+    """Verify G-06 XAI advisory triggers when median(|ml_ms - aic_ms|) > 4.0 ms (EN & TR)."""
+    high_gap_resp = {
+        "n_traces": 4,
+        "dead_trace_indices": [],
+        "corrupted_trace_indices": [],
+        "muted_trace_indices": [],
+        "picks": [
+            {
+                "trace_index": i,
+                "confidence_level": "medium",
+                "ml_ms": 20.0 + i * 5.0,
+                "aic_ms": 14.0 + i * 5.0,
+                "final_pick_ms": 17.0 + i * 5.0,
+            }
+            for i in range(4)
+        ],
+    }
+    en_high = build_xai_picking_summary(high_gap_resp, lang="en")
+    tr_high = build_xai_picking_summary(high_gap_resp, lang="tr")
+    assert "aic_physics" in en_high and "6.0 ms" in en_high
+    assert "aic_physics" in tr_high and "6.0 ms" in tr_high
+
+    low_gap_resp = {
+        **high_gap_resp,
+        "picks": [
+            {
+                "trace_index": i,
+                "confidence_level": "high",
+                "ml_ms": 20.0 + i * 5.0,
+                "aic_ms": 18.5 + i * 5.0,
+                "final_pick_ms": 19.2 + i * 5.0,
+            }
+            for i in range(4)
+        ],
+    }
+    assert "aic_physics" not in build_xai_picking_summary(low_gap_resp, lang="en")
+    assert "aic_physics" not in build_xai_picking_summary(low_gap_resp, lang="tr")

@@ -28,7 +28,11 @@ from stratascan.picking.physics_filter import (
     filter_picks_physics,
 )
 from stratascan.picking.sta_lta import STALTAConfig, pick_gather_sta_lta
-from stratascan.preprocessing.filters import ChannelQCReport, PreprocessingConfig
+from stratascan.preprocessing.filters import (
+    ChannelQCReport,
+    PreprocessingConfig,
+    preprocess_gather,
+)
 
 ConfidenceLevel = Literal["high", "medium", "low"]
 PickerMode = Literal["hybrid", "aic_physics", "sta_lta_physics"]
@@ -277,20 +281,29 @@ def pick_gather_ensemble(
         if cfg.physics_config is not None
         else PhysicsFilterConfig.for_wave_type(cfg.wave_type)
     )
-    from stratascan.picking.ml_picker import LightGBMFirstBreakPicker
-
-    if ml_picker is not None:
-        picker = ml_picker
+    use_ml = cfg.picker_mode == "hybrid"
+    picker: LightGBMFirstBreakPicker | None = None
+    if use_ml:
+        if ml_picker is not None:
+            picker = ml_picker
+        else:
+            ml_cfg = (
+                replace(cfg.ml_config, wave_type=cfg.wave_type)
+                if cfg.ml_config.model_path is None and cfg.ml_config.wave_type != cfg.wave_type
+                else cfg.ml_config
+            )
+            picker = LightGBMFirstBreakPicker(ml_cfg)
+        prep_causal, prep_zp = preprocess_dual_phase(gather, prep_cfg)
+        prep_active = prep_zp if prep_cfg.zero_phase else prep_causal
     else:
-        ml_cfg = (
-            replace(cfg.ml_config, wave_type=cfg.wave_type)
-            if cfg.ml_config.model_path is None and cfg.ml_config.wave_type != cfg.wave_type
-            else cfg.ml_config
+        prep_active = preprocess_gather(gather, prep_cfg)
+        prep_causal = (
+            prep_active
+            if not prep_cfg.zero_phase
+            else preprocess_gather(gather, replace(prep_cfg, zero_phase=False))
         )
-        picker = LightGBMFirstBreakPicker(ml_cfg)
+        prep_zp = prep_active
 
-    prep_causal, prep_zp = preprocess_dual_phase(gather, prep_cfg)
-    prep_active = prep_zp if prep_cfg.zero_phase else prep_causal
     qc = prep_active.qc
     fs = gather.sampling_rate_hz
     n_traces = gather.n_traces
@@ -318,12 +331,24 @@ def pick_gather_ensemble(
     aic_res = pick_gather_aic(
         prep_active.gather, config=aic_cfg, valid_mask=effective_valid
     )
-    ml_res = picker.pick_gather(
-        gather,
-        prep_causal=prep_causal,
-        prep_zero_phase=prep_zp,
-        valid_mask=effective_valid,
-    )
+    if use_ml and picker is not None:
+        ml_res = picker.pick_gather(
+            gather,
+            prep_causal=prep_causal,
+            prep_zero_phase=prep_zp,
+            valid_mask=effective_valid,
+        )
+    else:
+        ml_res = MLPickResult(
+            picks=PickResult(
+                method="lightgbm",
+                pick_samples=np.full(n_traces, -1, dtype=np.int64),
+                pick_times_s=np.full(n_traces, np.nan, dtype=np.float64),
+                scores=np.zeros(n_traces, dtype=np.float64),
+                valid_mask=np.zeros(n_traces, dtype=np.bool_),
+            ),
+            probabilities=np.zeros((n_traces, n_samples), dtype=np.float64),
+        )
 
     # 1. Per-trace consensus fusion + pre-filter HIL anchoring
     consensus_times = np.full(n_traces, np.nan, dtype=np.float64)
@@ -451,7 +476,11 @@ def pick_gather_ensemble(
                     _, t_local_aic_rel, _ = pick_trace_aic(
                         prep_active.gather.traces[i],
                         sampling_rate_hz=fs,
-                        config=AICConfig(use_auto_window=False, search_window_s=(aic_lo, aic_hi)),
+                        config=AICConfig(
+                            use_auto_window=False,
+                            min_margin_s=aic_cfg.min_margin_s,
+                            search_window_s=(aic_lo, aic_hi),
+                        ),
                     )
                     t_local_aic = (
                         t0_offset + t_local_aic_rel
@@ -537,10 +566,12 @@ def pick_gather_ensemble(
         final_samples[i] = sample_idx
         final_valid[i] = True
 
-        # Local ML probability at the final pick (±1 sample tolerance)
-        p_lo = max(0, sample_idx - 1)
-        p_hi = min(n_samples, sample_idx + 2)
-        ml_local_prob = float(np.max(ml_res.probabilities[i, p_lo:p_hi]))
+        # Local ML probability at the final pick (±1 sample tolerance) when ML ran
+        ml_local_prob = 0.0
+        if use_ml:
+            p_lo = max(0, sample_idx - 1)
+            p_hi = min(n_samples, sample_idx + 2)
+            ml_local_prob = float(np.max(ml_res.probabilities[i, p_lo:p_hi]))
 
         # Local SNR around final pick (computed on causal filtered trace to avoid precursor bias)
         snr_i = estimate_local_snr_db(
@@ -570,13 +601,25 @@ def pick_gather_ensemble(
         was_corrected = bool(guided_corrected[i] or phys_final.repaired_mask[i])
         phys_score = float(np.exp(-abs(res_ms) / 3.0)) * (0.65 if was_corrected else 1.0)
 
-        conf = float(
-            np.clip(
-                0.35 * ml_local_prob + 0.25 * agree_score + 0.20 * snr_score + 0.20 * phys_score,
-                0.0,
-                1.0,
+        if use_ml:
+            conf = float(
+                np.clip(
+                    0.35 * ml_local_prob
+                    + 0.25 * agree_score
+                    + 0.20 * snr_score
+                    + 0.20 * phys_score,
+                    0.0,
+                    1.0,
+                )
             )
-        )
+        else:
+            conf = float(
+                np.clip(
+                    0.40 * agree_score + 0.30 * snr_score + 0.30 * phys_score,
+                    0.0,
+                    1.0,
+                )
+            )
         confidence_scores[i] = conf
 
         if conf >= cfg.high_confidence_threshold and not was_corrected:
@@ -598,7 +641,7 @@ def pick_gather_ensemble(
                 reason = "physics_outlier_corrected"
             elif np.isfinite(snr_i) and snr_i < 4.0:
                 reason = "low_local_snr"
-            elif ml_local_prob < 0.30:
+            elif use_ml and ml_local_prob < 0.30:
                 reason = "low_ml_confidence"
             else:
                 reason = "picker_disagreement"

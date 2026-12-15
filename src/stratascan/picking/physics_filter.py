@@ -226,7 +226,8 @@ def _fit_local_robust_reference(
         if pool.size < 3:
             pool = np.arange(n_in)
         k_local = min(max(cfg.local_window_size, 3), pool.size)
-        nbr_order = pool[np.argsort(dist[pool])[:k_local]]
+        # Lexsort guarantees OS/NumPy-independent deterministic tie-breaking on symmetric offsets
+        nbr_order = pool[np.lexsort((inlier_x[pool], dist[pool]))[:k_local]]
         nx = inlier_x[nbr_order]
         nt = inlier_t[nbr_order]
         nd = dist[nbr_order]

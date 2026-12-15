@@ -9,6 +9,7 @@ from __future__ import annotations
 import csv
 import html
 import io
+import statistics
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
@@ -414,6 +415,15 @@ def build_xai_picking_summary(
     notch_active = notch_enabled and notch_freq_hz is not None
     freq_label = f"{int(round(notch_freq_hz))} Hz" if notch_freq_hz is not None else "50/60 Hz"
 
+    ml_aic_diffs = [
+        abs(float(p["ml_ms"]) - float(p["aic_ms"]))
+        for p in picks
+        if p.get("ml_ms") is not None
+        and p.get("aic_ms") is not None
+        and p.get("final_pick_ms") is not None
+    ]
+    med_ml_aic_diff = float(statistics.median(ml_aic_diffs)) if len(ml_aic_diffs) >= 3 else 0.0
+
     parts: list[str] = []
     if lang == "tr":
         parts.append(
@@ -434,6 +444,12 @@ def build_xai_picking_summary(
             )
         if overrides:
             parts.append(f"Kanal {overrides} kullanıcı (HIL) düzeltmesiyle güncellendi.")
+        if med_ml_aic_diff > 4.0:
+            parts.append(
+                f"Uyarı: ML ile klasik AIC arasındaki medyan fark yüksek "
+                f"({med_ml_aic_diff:.1f} ms > 4.0 ms; olası saha dalgacık farkı) — "
+                "temiz saha kayıtları için 'Yalnızca AIC + Fizik' (aic_physics) modu önerilir."
+            )
         parts.append(
             f"{freq_label} Butler–Russell harmonik notch filtresi aktif."
             if notch_active
@@ -458,6 +474,12 @@ def build_xai_picking_summary(
             )
         if overrides:
             parts.append(f"Channels {overrides} reflect active Human-in-the-Loop overrides.")
+        if med_ml_aic_diff > 4.0:
+            parts.append(
+                f"Advisory: Elevated ML-vs-AIC median discrepancy "
+                f"({med_ml_aic_diff:.1f} ms > 4.0 ms; possible field wavelet domain gap) — "
+                "consider switching Picker Engine to 'AIC + Physics Only' (aic_physics)."
+            )
         parts.append(
             f"{freq_label} Butler-Russell harmonic notch filtering is active."
             if notch_active
