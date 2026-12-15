@@ -74,6 +74,7 @@ class PDFReportInput:
     seismogram_png: bytes | None = None
     velocity_png: bytes | None = None
     unverified_client_report: bool = False
+    audit_digest: str | None = None
     generated_at_utc: str = field(
         default_factory=lambda: datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
     )
@@ -91,9 +92,16 @@ def _dejavu_font_paths() -> tuple[Path, Path]:
 class _StrataScanPDF(FPDF):
     """Custom FPDF subclass with clean technical footer and Unicode DejaVu typography."""
 
-    def __init__(self, *, lang: ReportLanguage, generated_at: str) -> None:
+    def __init__(
+        self,
+        *,
+        lang: ReportLanguage,
+        generated_at: str,
+        audit_digest: str | None = None,
+    ) -> None:
         super().__init__(orientation="P", unit="mm", format="A4")
         self._lang = lang
+        self._audit_digest = audit_digest
         _ = generated_at
         reg_path, bold_path = _dejavu_font_paths()
         self.add_font("DejaVu", "", str(reg_path))
@@ -116,7 +124,9 @@ class _StrataScanPDF(FPDF):
                 "TBDY 2018 Report"
             )
         )
-        self.cell(145.0, 5.0, footer_left, align="L")
+        if self._audit_digest:
+            footer_left = f"{footer_left} · Audit SHA256:{self._audit_digest[:12]}"
+        self.cell(150.0, 5.0, footer_left, align="L")
         page_lbl = (
             f"Sayfa {self.page_no()}/{{nb}}"
             if self._lang == "tr"
@@ -335,7 +345,11 @@ def _render_section_heading(pdf: _StrataScanPDF, title: str) -> None:
 def build_engineering_pdf_report(data: PDFReportInput) -> bytes:
     """Render a 1-2 page printable engineering PDF report and return raw PDF bytes."""
     lbl = _labels(data.lang)
-    pdf = _StrataScanPDF(lang=data.lang, generated_at=data.generated_at_utc)
+    pdf = _StrataScanPDF(
+        lang=data.lang,
+        generated_at=data.generated_at_utc,
+        audit_digest=data.audit_digest,
+    )
     pdf.alias_nb_pages()
     pdf.add_page()
 

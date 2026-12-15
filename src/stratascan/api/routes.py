@@ -943,6 +943,8 @@ async def generate_tbdy2018_report_endpoint(payload: ReportRequest) -> ReportRes
 
     report = build_tbdy2018_report(
         vs30_res,
+        n60_30=payload.n60_30,
+        cu_30_kpa=payload.cu_30_kpa,
         special_conditions=payload.special_conditions,
         site_id=payload.site_id,
     )
@@ -1059,6 +1061,8 @@ def _verify_and_build_pdf_tbdy_report(payload: PDFReportRequest) -> TBDY2018Repo
             )
         verified = build_tbdy2018_report(
             vs30_res,
+            n60_30=payload.n60_30,
+            cu_30_kpa=payload.cu_30_kpa,
             special_conditions=payload.special_conditions,
             site_id=payload.site_id,
         )
@@ -1088,6 +1092,8 @@ def _verify_and_build_pdf_tbdy_report(payload: PDFReportRequest) -> TBDY2018Repo
 
     expected_cls = classify_tbdy2018(
         client_rep.vs30_m_s,
+        n60_30=payload.n60_30,
+        cu_30_kpa=payload.cu_30_kpa,
         special_conditions=payload.special_conditions,
     )
     if client_rep.classification.soil_class != expected_cls.soil_class:
@@ -1115,6 +1121,8 @@ def _verify_and_build_pdf_tbdy_report(payload: PDFReportRequest) -> TBDY2018Repo
             )
         return build_tbdy2018_report(
             vs30_res,
+            n60_30=payload.n60_30,
+            cu_30_kpa=payload.cu_30_kpa,
             special_conditions=payload.special_conditions,
             site_id=payload.site_id,
         )
@@ -1146,6 +1154,8 @@ def _verify_and_build_pdf_tbdy_report(payload: PDFReportRequest) -> TBDY2018Repo
     )
     return build_tbdy2018_report(
         vs30_res,
+        n60_30=payload.n60_30,
+        cu_30_kpa=payload.cu_30_kpa,
         special_conditions=payload.special_conditions,
         site_id=payload.site_id,
     )
@@ -1228,6 +1238,7 @@ def _render_pdf_sync(payload: PDFReportRequest, settings: Settings) -> bytes:
         layers=tuple(layers_pdf),
         tbdy_report=verified_tbdy,
         xai_summary=payload.xai_summary,
+        audit_digest=payload.audit_digest,
         warnings=tuple(warnings_list),
         seismogram_png=seismogram_png,
         velocity_png=velocity_png,
@@ -1313,6 +1324,8 @@ async def import_external_vs_profile_endpoint(
     )
     report = build_tbdy2018_report(
         vs30_res,
+        n60_30=payload.n60_30,
+        cu_30_kpa=payload.cu_30_kpa,
         special_conditions=payload.special_conditions,
         site_id=payload.site_id,
     )

@@ -21,6 +21,12 @@ from stratascan.io.reader import (
     stream_to_gather,
     write_segy,
 )
+from stratascan.io.session import (
+    ProjectSession,
+    build_project_session,
+    compute_bytes_sha256,
+    verify_project_session,
+)
 from stratascan.io.synthetic import (
     LayerModel,
     SyntheticConfig,
@@ -36,6 +42,7 @@ from stratascan.io.synthetic import (
 __all__ = [
     "ExternalVsProfile",
     "LayerModel",
+    "ProjectSession",
     "SeismicGather",
     "SeismicIOError",
     "SeismicValidationError",
@@ -45,6 +52,8 @@ __all__ = [
     "TraceMetadata",
     "UnsupportedFormatError",
     "VsProfileFormat",
+    "build_project_session",
+    "compute_bytes_sha256",
     "compute_refraction_first_breaks",
     "detect_seismic_format",
     "export_seisimager_picks",
@@ -57,5 +66,6 @@ __all__ = [
     "parse_external_vs_profile",
     "read_seismic_file",
     "stream_to_gather",
+    "verify_project_session",
     "write_segy",
 ]

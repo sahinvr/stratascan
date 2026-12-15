@@ -148,6 +148,11 @@ class TBDY2018Classification(BaseModel):
     soil_class: TBDY2018SoilClass
     base_vs30_class: TBDY2018SoilClass
     vs30_m_s: float = Field(gt=0.0)
+    n60_30: float | None = Field(default=None, ge=0.0)
+    n60_30_class: TBDY2018SoilClass | None = None
+    cu_30_kpa: float | None = Field(default=None, ge=0.0)
+    cu_30_class: TBDY2018SoilClass | None = None
+    governing_parameter: str = "vs30"
     vs30_threshold_rule: str
     description_tr: str
     description_en: str
@@ -193,6 +198,16 @@ class TBDY2018Report(BaseModel):
     warnings: tuple[str, ...] = ()
 
 
+_SOIL_CLASS_RANK: dict[TBDY2018SoilClass, int] = {
+    TBDY2018SoilClass.ZA: 0,
+    TBDY2018SoilClass.ZB: 1,
+    TBDY2018SoilClass.ZC: 2,
+    TBDY2018SoilClass.ZD: 3,
+    TBDY2018SoilClass.ZE: 4,
+    TBDY2018SoilClass.ZF: 5,
+}
+
+
 def classify_vs30_base(vs30_m_s: float) -> TBDY2018SoilClass:
     """Map a strictly positive `Vs30` (m/s) value to its base TBDY 2018 class (ZA-ZE)."""
     if not (vs30_m_s > 0.0) or vs30_m_s == float("inf"):
@@ -209,13 +224,44 @@ def classify_vs30_base(vs30_m_s: float) -> TBDY2018SoilClass:
     return TBDY2018SoilClass.ZE
 
 
+def classify_n60_30_base(n60_30: float) -> TBDY2018SoilClass:
+    """Map SPT `(N60)30` (blows/30 cm) to TBDY 2018 Table 16.1 soil class (ZC-ZE)."""
+    if not (n60_30 >= 0.0) or n60_30 == float("inf"):
+        raise ValueError(f"n60_30 must be finite and non-negative, got {n60_30}.")
+    if n60_30 > 50.0:
+        return TBDY2018SoilClass.ZC
+    if n60_30 >= 15.0:
+        return TBDY2018SoilClass.ZD
+    return TBDY2018SoilClass.ZE
+
+
+def classify_cu_30_base(cu_30_kpa: float) -> TBDY2018SoilClass:
+    """Map undrained shear strength `(cu)30` (kPa) to TBDY 2018 Table 16.1 class (ZC-ZE)."""
+    if not (cu_30_kpa >= 0.0) or cu_30_kpa == float("inf"):
+        raise ValueError(f"cu_30_kpa must be finite and non-negative, got {cu_30_kpa}.")
+    if cu_30_kpa > 250.0:
+        return TBDY2018SoilClass.ZC
+    if cu_30_kpa >= 70.0:
+        return TBDY2018SoilClass.ZD
+    return TBDY2018SoilClass.ZE
+
+
 def classify_tbdy2018(
     vs30_m_s: float,
     *,
+    n60_30: float | None = None,
+    cu_30_kpa: float | None = None,
     special_conditions: SiteSpecialConditions | None = None,
 ) -> TBDY2018Classification:
-    """Deterministically classify local soil class (ZA-ZF) per TBDY 2018 Table 16.1."""
+    """Deterministically classify local soil class (ZA-ZF) per TBDY 2018 Table 16.1.
+
+    When borehole `(N60)30` and/or `(cu)30` values are supplied alongside `(Vs)30`,
+    applies the conservative (worst-case) site class rank (`ZE > ZD > ZC > ZB > ZA`,
+    with `ZF` overriding all) and records the governing parameter.
+    """
     base_class = classify_vs30_base(vs30_m_s)
+    n60_class = classify_n60_30_base(n60_30) if n60_30 is not None else None
+    cu_class = classify_cu_30_base(cu_30_kpa) if cu_30_kpa is not None else None
     conditions = special_conditions if special_conditions is not None else SiteSpecialConditions()
 
     zf_triggers = conditions.evaluate_zf_triggers()
@@ -224,27 +270,65 @@ def classify_tbdy2018(
 
     if zf_triggers:
         final_class = TBDY2018SoilClass.ZF
+        governing = "special_conditions"
         requires_study = True
         warnings_list.append(
             "Site classified as ZF: site-specific geotechnical investigation and "
             "dynamic response analysis are mandatory under TBDY 2018."
         )
-    elif ze_soft_clay and base_class != TBDY2018SoilClass.ZE:
-        final_class = TBDY2018SoilClass.ZE
-        requires_study = False
-        warnings_list.append(
-            f"Upgraded from {base_class.value} to ZE due to >3 m soft clay layer "
-            "(PI > 20, w >= 40%, cu < 25 kPa)."
-        )
     else:
         final_class = base_class
+        governing = "vs30"
         requires_study = False
+
+        if n60_class is not None:
+            if _SOIL_CLASS_RANK[n60_class] > _SOIL_CLASS_RANK[final_class]:
+                warnings_list.append(
+                    f"Conservative override: borehole (N60)30={n60_30:.1f} ({n60_class.value}) "
+                    f"is more conservative than Vs30={vs30_m_s:.1f} m/s ({final_class.value})."
+                )
+                final_class = n60_class
+                governing = "n60_30"
+            elif n60_class != base_class:
+                warnings_list.append(
+                    f"Indicator divergence: Vs30={vs30_m_s:.1f} m/s ({base_class.value}) "
+                    f"vs. (N60)30={n60_30:.1f} ({n60_class.value}); retaining conservative "
+                    f"class {final_class.value}."
+                )
+
+        if cu_class is not None:
+            if _SOIL_CLASS_RANK[cu_class] > _SOIL_CLASS_RANK[final_class]:
+                warnings_list.append(
+                    f"Conservative override: borehole (cu)30={cu_30_kpa:.1f} kPa "
+                    f"({cu_class.value}) is more conservative than {final_class.value}."
+                )
+                final_class = cu_class
+                governing = "cu_30_kpa"
+            elif cu_class != base_class:
+                warnings_list.append(
+                    f"Indicator divergence: Vs30={vs30_m_s:.1f} m/s ({base_class.value}) "
+                    f"vs. (cu)30={cu_30_kpa:.1f} kPa ({cu_class.value}); retaining conservative "
+                    f"class {final_class.value}."
+                )
+
+        if ze_soft_clay and final_class != TBDY2018SoilClass.ZE:
+            warnings_list.append(
+                f"Upgraded from {final_class.value} to ZE due to >3 m soft clay layer "
+                "(PI > 20, w >= 40%, cu < 25 kPa)."
+            )
+            final_class = TBDY2018SoilClass.ZE
+            governing = "special_conditions"
 
     rule, desc_tr, desc_en = SOIL_CLASS_METADATA[final_class]
     return TBDY2018Classification(
         soil_class=final_class,
         base_vs30_class=base_class,
         vs30_m_s=float(vs30_m_s),
+        n60_30=float(n60_30) if n60_30 is not None else None,
+        n60_30_class=n60_class,
+        cu_30_kpa=float(cu_30_kpa) if cu_30_kpa is not None else None,
+        cu_30_class=cu_class,
+        governing_parameter=governing,
         vs30_threshold_rule=rule,
         description_tr=desc_tr,
         description_en=desc_en,
@@ -258,6 +342,8 @@ def classify_tbdy2018(
 def build_tbdy2018_report(
     vs30_result: Vs30Result,
     *,
+    n60_30: float | None = None,
+    cu_30_kpa: float | None = None,
     special_conditions: SiteSpecialConditions | None = None,
     refraction_model: RefractionModel | None = None,
     site_id: str | None = None,
@@ -265,6 +351,8 @@ def build_tbdy2018_report(
     """Build a complete, auditable Pydantic `TBDY2018Report` from a `Vs30Result`."""
     classification = classify_tbdy2018(
         vs30_result.vs30_m_s,
+        n60_30=n60_30,
+        cu_30_kpa=cu_30_kpa,
         special_conditions=special_conditions,
     )
 
@@ -288,13 +376,14 @@ def build_tbdy2018_report(
         if missing_cu_warn not in warnings_list:
             warnings_list.append(missing_cu_warn)
 
-    scope_warning = (
-        "TBDY 2018 Table 16.1 classification is computed from surface seismic (Vs)30 only; "
-        "borehole (N60)30 and (cu)30 criteria remain outside surface seismic scope and "
-        "must be verified when geotechnical boring data is available."
-    )
-    if scope_warning not in warnings_list:
-        warnings_list.append(scope_warning)
+    if n60_30 is None and cu_30_kpa is None:
+        scope_warning = (
+            "TBDY 2018 Table 16.1 classification is computed from surface seismic (Vs)30 only; "
+            "borehole (N60)30 and (cu)30 criteria remain outside surface seismic scope and "
+            "must be verified when geotechnical boring data is available."
+        )
+        if scope_warning not in warnings_list:
+            warnings_list.append(scope_warning)
 
     is_empirical = vs30_result.is_empirical_estimate or not vs30_result.is_measured_vs
     bottom_vs = vs30_result.contributions[-1].vs_m_s if vs30_result.contributions else 0.0

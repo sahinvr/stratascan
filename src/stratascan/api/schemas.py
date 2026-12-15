@@ -312,6 +312,8 @@ class ReportRequest(BaseModel):
     resolved_depth_m: float = Field(default=30.0, ge=0.0)
     is_measured_vs: bool = True
     is_empirical_estimate: bool = False
+    n60_30: float | None = Field(default=None, ge=0.0)
+    cu_30_kpa: float | None = Field(default=None, ge=0.0)
     special_conditions: SiteSpecialConditions = Field(default_factory=SiteSpecialConditions)
 
     @model_validator(mode="after")
@@ -347,7 +349,10 @@ class PDFReportRequest(BaseModel):
     xai_summary: str = Field(default="", max_length=4000)
     model: ModelResponse | None = None
     tbdy_report: TBDY2018Report | None = None
+    n60_30: float | None = Field(default=None, ge=0.0)
+    cu_30_kpa: float | None = Field(default=None, ge=0.0)
     special_conditions: SiteSpecialConditions = Field(default_factory=SiteSpecialConditions)
+    audit_digest: str | None = Field(default=None, max_length=128)
     seismogram_png_b64: str | None = Field(default=None, max_length=10_000_000)
 
 
@@ -382,6 +387,8 @@ class ExternalVsImportRequest(BaseModel):
     profile_text: str = Field(min_length=3, max_length=65536)
     is_measured_vs: bool = True
     is_empirical_estimate: bool = False
+    n60_30: float | None = Field(default=None, ge=0.0)
+    cu_30_kpa: float | None = Field(default=None, ge=0.0)
     special_conditions: SiteSpecialConditions = Field(default_factory=SiteSpecialConditions)
 
 
