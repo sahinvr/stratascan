@@ -539,3 +539,34 @@ def test_synthetic_coda_preserves_pre_arrival_and_elevates_coda() -> None:
         )
     post_diff = np.mean(np.abs(with_coda.gather.traces - no_coda.gather.traces))
     assert post_diff > 1e-4
+
+
+def test_feature_names_decoupled_from_aic() -> None:
+    """ML feature vector must stay 35-dimensional and completely independent of Maeda AIC."""
+    assert N_FEATURES == 35
+    assert not any("aic" in name for name in FEATURE_NAMES)
+
+
+def test_train_lightgbm_picker_smoke_and_load(tmp_path: Path) -> None:
+    """Tiny 2-gather training smoke test must produce valid reloadable native artifacts."""
+    from stratascan.picking.ml_picker import TrainingConfig, train_lightgbm_picker
+
+    out_model = tmp_path / "smoke_p.txt"
+    summary = train_lightgbm_picker(
+        TrainingConfig(
+            wave_type="P",
+            train_seed=111,
+            val_seed=222,
+            n_train_gathers=2,
+            n_val_gathers=1,
+            n_traces_per_gather=8,
+            num_boost_round=8,
+            output_model_path=out_model,
+        )
+    )
+    assert out_model.exists()
+    assert out_model.with_suffix(".meta.json").exists()
+    assert summary.best_iteration >= 1
+    assert tuple(summary.feature_names) == FEATURE_NAMES
+    reloaded = LightGBMFirstBreakPicker(MLPickerConfig(model_path=out_model, wave_type="P"))
+    assert reloaded.model_path == out_model

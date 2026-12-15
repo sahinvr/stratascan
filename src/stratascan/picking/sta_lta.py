@@ -68,6 +68,7 @@ def compute_characteristic_function(
     *,
     cf_mode: CharacteristicFunctionMode = "energy",
     allen_weight: float = 3.0,
+    sampling_rate_hz: float | None = None,
 ) -> NDArray[np.float64]:
     """Transform a 1D waveform into a non-negative onset-sensitive characteristic function."""
     x = np.asarray(trace, dtype=np.float64)
@@ -79,6 +80,8 @@ def compute_characteristic_function(
         diff = np.empty_like(x)
         diff[0] = 0.0
         diff[1:] = x[1:] - x[:-1]
+        if sampling_rate_hz is not None and sampling_rate_hz > 0.0:
+            diff = diff * (float(sampling_rate_hz) / 2000.0)
         return (x * x) + allen_weight * (diff * diff)
     raise ValueError(f"Unsupported cf_mode: {cf_mode}")
 
@@ -107,7 +110,12 @@ def compute_sta_lta_curve(
     if n <= n_min_lta + 2:
         return np.zeros(n, dtype=np.float64)
 
-    cf = compute_characteristic_function(x, cf_mode=cfg.cf_mode, allen_weight=cfg.allen_weight)
+    cf = compute_characteristic_function(
+        x,
+        cf_mode=cfg.cf_mode,
+        allen_weight=cfg.allen_weight,
+        sampling_rate_hz=sampling_rate_hz,
+    )
     csum = np.empty(n + 1, dtype=np.float64)
     csum[0] = 0.0
     np.cumsum(cf, out=csum[1:])

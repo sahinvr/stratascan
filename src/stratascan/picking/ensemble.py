@@ -31,17 +31,19 @@ from stratascan.picking.sta_lta import STALTAConfig, pick_gather_sta_lta
 from stratascan.preprocessing.filters import ChannelQCReport, PreprocessingConfig
 
 ConfidenceLevel = Literal["high", "medium", "low"]
+PickerMode = Literal["hybrid", "aic_physics", "sta_lta_physics"]
 
 
 @dataclass(frozen=True)
 class EnsembleConfig:
     """Configuration for the hybrid STA/LTA + AIC + LightGBM + physics ensemble picker."""
 
-    prep_config: PreprocessingConfig = field(default_factory=PreprocessingConfig)
+    prep_config: PreprocessingConfig | None = None
     sta_lta_config: STALTAConfig | None = None
-    aic_config: AICConfig = field(default_factory=AICConfig)
+    aic_config: AICConfig | None = None
     ml_config: MLPickerConfig = field(default_factory=MLPickerConfig)
     wave_type: WaveType = "P"
+    picker_mode: PickerMode = "hybrid"
     physics_config: PhysicsFilterConfig | None = None
 
     agreement_tolerance_s: float = 0.0025
@@ -255,10 +257,20 @@ def pick_gather_ensemble(
         )
 
     cfg = config if config is not None else EnsembleConfig()
+    prep_cfg = (
+        cfg.prep_config
+        if cfg.prep_config is not None
+        else PreprocessingConfig.for_wave_type(cfg.wave_type)
+    )
     sta_cfg = (
         cfg.sta_lta_config
         if cfg.sta_lta_config is not None
         else STALTAConfig.for_wave_type(cfg.wave_type)
+    )
+    aic_cfg = (
+        cfg.aic_config
+        if cfg.aic_config is not None
+        else AICConfig.for_wave_type(cfg.wave_type)
     )
     phys_cfg = (
         cfg.physics_config
@@ -277,8 +289,8 @@ def pick_gather_ensemble(
         )
         picker = LightGBMFirstBreakPicker(ml_cfg)
 
-    prep_causal, prep_zp = preprocess_dual_phase(gather, cfg.prep_config)
-    prep_active = prep_zp if cfg.prep_config.zero_phase else prep_causal
+    prep_causal, prep_zp = preprocess_dual_phase(gather, prep_cfg)
+    prep_active = prep_zp if prep_cfg.zero_phase else prep_causal
     qc = prep_active.qc
     fs = gather.sampling_rate_hz
     n_traces = gather.n_traces
@@ -304,7 +316,7 @@ def pick_gather_ensemble(
         prep_active.gather, config=sta_cfg, valid_mask=effective_valid
     )
     aic_res = pick_gather_aic(
-        prep_active.gather, config=cfg.aic_config, valid_mask=effective_valid
+        prep_active.gather, config=aic_cfg, valid_mask=effective_valid
     )
     ml_res = picker.pick_gather(
         gather,
@@ -328,6 +340,14 @@ def pick_gather_ensemble(
             effective_valid[i] = True
             continue
         if not bool(effective_valid[i]):
+            continue
+        if cfg.picker_mode == "aic_physics":
+            consensus_times[i] = float(aic_res.pick_times_s[i])
+            consensus_weights[i] = max(0.25, float(aic_res.scores[i]))
+            continue
+        if cfg.picker_mode == "sta_lta_physics":
+            consensus_times[i] = float(sta_res.pick_times_s[i])
+            consensus_weights[i] = max(0.25, float(sta_res.scores[i]))
             continue
         t_c, w_c, sp_ms, disagreed = _fuse_single_trace_candidates(
             t_ml=float(ml_res.picks.pick_times_s[i]),
@@ -387,6 +407,32 @@ def pick_gather_ensemble(
                 continue
 
             t_ref_rel = t_ref - t0_offset
+            if cfg.picker_mode == "aic_physics":
+                aic_lo = max(0.0, t_ref_rel - 0.025)
+                aic_hi = min((n_samples - 1) / fs, t_ref_rel + 0.020)
+                _, t_local_aic_rel, _ = pick_trace_aic(
+                    prep_active.gather.traces[i],
+                    sampling_rate_hz=fs,
+                    config=AICConfig(
+                        use_auto_window=False,
+                        min_margin_s=aic_cfg.min_margin_s,
+                        search_window_s=(aic_lo, aic_hi),
+                    ),
+                )
+                if np.isfinite(t_local_aic_rel) and abs(t_local_aic_rel - t_ref_rel) <= 0.0040:
+                    refined_times[i] = t0_offset + t_local_aic_rel
+                    refined_weights[i] = 0.65
+                else:
+                    refined_times[i] = t_ref
+                    refined_weights[i] = 0.25
+                guided_corrected[i] = True
+                continue
+            if cfg.picker_mode == "sta_lta_physics":
+                refined_times[i] = t_ref
+                refined_weights[i] = 0.25
+                guided_corrected[i] = True
+                continue
+
             lo_s = max(0.0, t_ref_rel - cfg.guided_search_radius_s)
             hi_s = min((n_samples - 1) / fs, t_ref_rel + cfg.guided_search_radius_s)
             lo_idx = int(np.floor(lo_s * fs))

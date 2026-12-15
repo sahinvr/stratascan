@@ -7,6 +7,7 @@ dual-phase (`zero_phase=False` + `zero_phase=True`) sliding-window features.
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import asdict, dataclass
 from importlib import resources
 from pathlib import Path
@@ -123,11 +124,18 @@ class MLPickerConfig:
 
     model_path: Path | None = None
     wave_type: WaveType = "P"
-    smooth_sigma_samples: float = 1.0
+    smooth_sigma_s: float = 0.0005
+    smooth_sigma_samples: float | None = None
     min_pick_time_s: float = 0.0025
-    onset_prob_threshold: float = 0.40
+    onset_prob_threshold: float = 0.35
     onset_peak_window_s: float = 0.012
     search_window_s: tuple[float, float] | None = None
+
+    def sigma_samples_for_fs(self, sampling_rate_hz: float) -> float:
+        """Convert smoothing width to samples while preserving explicit sample overrides."""
+        if self.smooth_sigma_samples is not None:
+            return float(self.smooth_sigma_samples)
+        return max(0.5, float(self.smooth_sigma_s) * float(sampling_rate_hz))
 
 
 @dataclass(frozen=True)
@@ -206,7 +214,7 @@ def _select_first_onset_idx(
     """Pick the FIRST high-probability onset peak (preventing jumps to later ground roll)."""
     window = probs[lo:hi]
     max_p = float(np.max(window))
-    eff_thresh = max(cfg.onset_prob_threshold, 0.55 * max_p)
+    eff_thresh = min(0.45, max(cfg.onset_prob_threshold, 0.50 * max_p))
     above = np.flatnonzero(window >= eff_thresh)
     if above.size > 0:
         first_cross = int(above[0])
@@ -246,16 +254,22 @@ def _sample_trace_training_points(
     labels: list[float] = []
     weights: list[float] = []
 
-    # Exact onset positive + adjacent ±1 sample positives
+    # Time-invariant positive onset labels (±0.75 ms) and exclusion band (±1.5 ms)
+    pos_radius = max(1, int(round(0.00075 * sampling_rate_hz)))
+    excl_radius = max(pos_radius + 1, int(round(0.0015 * sampling_rate_hz)))
+    off_weight = 2.0 / float(pos_radius) if pos_radius > 1 else 2.0
+
     indices.append(true_idx)
     labels.append(1.0)
     weights.append(4.0)
-    for delta in (-1, 1):
+    for delta in range(-pos_radius, pos_radius + 1):
+        if delta == 0:
+            continue
         idx = true_idx + delta
         if 0 <= idx < n_samples:
             indices.append(idx)
             labels.append(1.0)
-            weights.append(2.0)
+            weights.append(off_weight)
 
     # Hard pre-arrival noise-peak negatives strictly before precursor window [0, pre_far)
     pre_far = max(0, true_idx - int(round(0.012 * sampling_rate_hz)))
@@ -302,7 +316,9 @@ def _sample_trace_training_points(
                 weights.append(2.5)
 
     # Random background negatives across the rest of the trace
-    excluded = set(range(max(0, true_idx - 2), min(n_samples, true_idx + 3)))
+    excluded = set(
+        range(max(0, true_idx - excl_radius), min(n_samples, true_idx + excl_radius + 1))
+    )
     bg_pool = np.array([i for i in range(n_samples) if i not in excluded], dtype=np.int64)
     if bg_pool.size > 0:
         n_bg = min(14, bg_pool.size)
@@ -406,7 +422,7 @@ def _generate_split_dataset(
 
         hum_ratio = float(rng.uniform(0.0, 0.25))
         use_attenuation = bool(g_idx % 5 != 0)
-        use_coda = bool(g_idx % 2 == 0)
+        use_coda = bool((g_idx // 2) % 2 == 0)
         coda_ratio = float(rng.uniform(0.10, 0.30)) if use_coda else 0.0
 
         syn = generate_synthetic_gather(
@@ -480,7 +496,7 @@ def train_lightgbm_picker(config: TrainingConfig | None = None) -> TrainingSumma
     """Train a compact LightGBM onset picker on leakage-free synthetic splits and save artifact."""
     lgb = _import_lightgbm()
     cfg = config if config is not None else TrainingConfig()
-    prep_base_cfg = PreprocessingConfig()
+    prep_base_cfg = PreprocessingConfig.for_wave_type(cfg.wave_type)
 
     logger.info(
         "training_lgbm_picker_start",
@@ -554,7 +570,7 @@ def train_lightgbm_picker(config: TrainingConfig | None = None) -> TrainingSumma
             booster.predict(feats, num_iteration=booster.best_iteration),
             dtype=np.float64,
         )
-        probs = _smooth_probabilities(probs, sigma_samples=eval_cfg.smooth_sigma_samples)
+        probs = _smooth_probabilities(probs, sigma_samples=eval_cfg.sigma_samples_for_fs(fs))
         lo_val = max(int(round(eval_cfg.min_pick_time_s * fs)), 0)
         best_idx = _select_first_onset_idx(probs, lo_val, probs.size, fs, eval_cfg)
         pred_s = best_idx / fs
@@ -628,6 +644,7 @@ class LightGBMFirstBreakPicker:
                 "Run `train_lightgbm_picker()` first."
             )
         self._booster: lgb.Booster = lgb_mod.Booster(model_file=str(model_path))
+        self._predict_lock = threading.Lock()
         model_features = tuple(self._booster.feature_name())
         if model_features != FEATURE_NAMES:
             raise ValueError(
@@ -649,8 +666,11 @@ class LightGBMFirstBreakPicker:
             return np.zeros(n, dtype=np.float64)
 
         feats = extract_trace_features(trace_causal, trace_zero_phase, sampling_rate_hz)
-        raw_probs = np.asarray(self._booster.predict(feats), dtype=np.float64)
-        smoothed = _smooth_probabilities(raw_probs, sigma_samples=self.config.smooth_sigma_samples)
+        with self._predict_lock:
+            raw_probs = np.asarray(self._booster.predict(feats, num_threads=1), dtype=np.float64)
+        smoothed = _smooth_probabilities(
+            raw_probs, sigma_samples=self.config.sigma_samples_for_fs(sampling_rate_hz)
+        )
         return np.clip(smoothed, 0.0, 1.0)
 
     def pick_gather(
@@ -705,12 +725,16 @@ class LightGBMFirstBreakPicker:
 
         if active_indices and hi_global > lo_global:
             stacked = np.vstack(feature_blocks)
-            all_preds = np.asarray(self._booster.predict(stacked), dtype=np.float64)
+            with self._predict_lock:
+                all_preds = np.asarray(
+                    self._booster.predict(stacked, num_threads=1), dtype=np.float64
+                )
+            sigma_samples = self.config.sigma_samples_for_fs(fs)
             for block_pos, tr_idx in enumerate(active_indices):
                 start = block_pos * n_samples
                 trace_probs = _smooth_probabilities(
                     all_preds[start : start + n_samples],
-                    sigma_samples=self.config.smooth_sigma_samples,
+                    sigma_samples=sigma_samples,
                 )
                 trace_probs = np.clip(trace_probs, 0.0, 1.0)
                 probs_matrix[tr_idx] = trace_probs

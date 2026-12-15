@@ -188,3 +188,44 @@ def test_pickers_honor_positive_gather_start_time_s() -> None:
     np.testing.assert_allclose(sta_shift.pick_times_s, sta_base.pick_times_s + 0.050, atol=1e-6)
     np.testing.assert_allclose(aic_shift.pick_times_s, aic_base.pick_times_s + 0.050, atol=1e-6)
     np.testing.assert_allclose(ens_shift.pick_times_s, ens_base.pick_times_s + 0.050, atol=1e-6)
+
+
+def test_allen_cf_is_sampling_rate_invariant() -> None:
+    """Allen characteristic function peak must scale consistently from 500 Hz to 4000 Hz."""
+    from stratascan.picking.sta_lta import compute_characteristic_function
+
+    t_500 = np.arange(500, dtype=np.float64) / 500.0
+    t_4000 = np.arange(4000, dtype=np.float64) / 4000.0
+    sig_500 = np.sin(2.0 * np.pi * 60.0 * t_500)
+    sig_4000 = np.sin(2.0 * np.pi * 60.0 * t_4000)
+
+    cf_500 = compute_characteristic_function(sig_500, cf_mode="allen", sampling_rate_hz=500.0)
+    cf_4000 = compute_characteristic_function(sig_4000, cf_mode="allen", sampling_rate_hz=4000.0)
+    assert float(np.median(cf_500[10:-10])) == pytest.approx(
+        float(np.median(cf_4000[80:-80])), rel=0.05
+    )
+
+
+def test_ensemble_supports_selectable_picker_modes() -> None:
+    """EnsembleConfig must support hybrid, aic_physics, and sta_lta_physics modes."""
+    from stratascan.picking.ensemble import EnsembleConfig, pick_gather_ensemble
+
+    syn = generate_synthetic_gather(
+        SyntheticConfig(
+            n_traces=12,
+            snr_db=14.0,
+            dead_trace_indices=(),
+            corrupted_trace_indices=(),
+            seed=21,
+        )
+    )
+    res_aic = pick_gather_ensemble(
+        syn.gather, config=EnsembleConfig(wave_type="P", picker_mode="aic_physics")
+    )
+    res_sta = pick_gather_ensemble(
+        syn.gather, config=EnsembleConfig(wave_type="P", picker_mode="sta_lta_physics")
+    )
+    assert res_aic.n_picked == 12
+    assert res_sta.n_picked == 12
+    assert np.mean(np.abs(res_aic.pick_times_s - syn.first_breaks_s)) * 1000.0 < 3.5
+    assert np.mean(np.abs(res_sta.pick_times_s - syn.first_breaks_s)) * 1000.0 < 5.0

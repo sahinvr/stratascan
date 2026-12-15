@@ -17,7 +17,6 @@ from numpy.typing import NDArray
 from scipy import ndimage
 
 from stratascan.io.reader import SeismicGather
-from stratascan.picking.aic import AICConfig, _resolve_aic_window, compute_aic_curve
 from stratascan.picking.sta_lta import STALTAConfig, compute_sta_lta_curve
 from stratascan.preprocessing.filters import (
     PreprocessedGather,
@@ -65,11 +64,6 @@ FEATURE_NAMES: tuple[str, ...] = (
     "zp_prior_runmax_over_bg",
     "c_fwd_over_runmax",
     "zp_fwd_over_runmax",
-    # Windowed Maeda AIC prominence features
-    "c_aic_prominence",
-    "zp_aic_prominence",
-    "c_aic_dist_to_min",
-    "zp_aic_dist_to_min",
     # Local temporal context (-3 ms / +3 ms shifts of medium STA/LTA)
     "c_stalta_med_lag_3ms",
     "c_stalta_med_lead_3ms",
@@ -150,43 +144,6 @@ def _shift_curve(curve: NDArray[np.float64], shift_samples: int) -> NDArray[np.f
             out[:k] = curve[0]
             out[k:] = curve[:-k]
     return out
-
-
-def _aic_features(
-    trace: NDArray[np.float64],
-    sampling_rate_hz: float,
-) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-    """Compute bounded per-sample AIC prominence and relative distance-to-minimum features."""
-    n = trace.size
-    cfg = AICConfig()
-    margin = max(int(round(cfg.min_margin_s * sampling_rate_hz)), 4)
-    lo, hi = _resolve_aic_window(trace, sampling_rate_hz=sampling_rate_hz, cfg=cfg)
-    if hi - lo <= 2 * margin + 4:
-        lo, hi = 0, n
-
-    aic_win = compute_aic_curve(trace[lo:hi], min_margin_samples=margin)
-    finite = np.isfinite(aic_win)
-
-    prominence = np.zeros(n, dtype=np.float64)
-    dist_to_min = np.full(n, -10.0, dtype=np.float64)
-    if not np.any(finite):
-        return prominence, dist_to_min
-
-    finite_vals = aic_win[finite]
-    med_aic = float(np.median(finite_vals))
-    min_aic = float(np.min(finite_vals))
-    scale = max(float(np.std(finite_vals)), 1.0)
-
-    prom_win = np.zeros_like(aic_win)
-    n_finite = max(float(finite_vals.size), 1.0)
-    prom_win[finite] = np.clip((med_aic - aic_win[finite]) / n_finite, -5.0, 5.0)
-    prominence[lo:hi] = prom_win
-
-    dist_win = np.full_like(aic_win, -10.0)
-    dist_win[finite] = np.clip((min_aic - aic_win[finite]) / scale, -10.0, 0.0)
-    dist_to_min[lo:hi] = dist_win
-
-    return prominence, dist_to_min
 
 
 def extract_trace_features(
@@ -325,9 +282,6 @@ def extract_trace_features(
     c_fwd_over_runmax = np.log1p(c_fwd_12 / (c_runmax + c_eps))
     z_fwd_over_runmax = np.log1p(z_fwd_12 / (z_runmax + z_eps))
 
-    c_aic_prom, c_aic_dist = _aic_features(xc, fs)
-    z_aic_prom, z_aic_dist = _aic_features(xz, fs)
-
     shift_3ms = max(int(round(0.003 * fs)), 1)
     c_sl_m_lag = _shift_curve(c_sl_m, -shift_3ms)
     c_sl_m_lead = _shift_curve(c_sl_m, shift_3ms)
@@ -367,10 +321,6 @@ def extract_trace_features(
             z_prior_runmax,
             c_fwd_over_runmax,
             z_fwd_over_runmax,
-            c_aic_prom,
-            z_aic_prom,
-            c_aic_dist,
-            z_aic_dist,
             c_sl_m_lag,
             c_sl_m_lead,
             z_sl_m_lag,
