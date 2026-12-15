@@ -166,6 +166,36 @@ def _velocity_cone_consensus(
     return support
 
 
+def _weighted_median(values: NDArray[np.float64], weights: NDArray[np.float64]) -> float:
+    """Compute weighted median robustly invariant to float-rounding tie permutations."""
+    order = np.argsort(values, kind="mergesort")
+    sorted_vals = values[order]
+    sorted_w = weights[order]
+    span = abs(float(sorted_vals[-1] - sorted_vals[0])) if sorted_vals.size > 1 else 0.0
+    merge_tol = 1e-10 * max(1.0, span)
+
+    unique_vals: list[float] = []
+    unique_w: list[float] = []
+    for v_raw, w_raw in zip(sorted_vals, sorted_w, strict=True):
+        v = float(v_raw)
+        w = float(w_raw)
+        if unique_vals and abs(v - unique_vals[-1]) <= merge_tol:
+            w_prev = unique_w[-1]
+            w_tot = w_prev + w
+            unique_vals[-1] = (unique_vals[-1] * w_prev + v * w) / w_tot if w_tot > 0.0 else v
+            unique_w[-1] = w_tot
+        else:
+            unique_vals.append(v)
+            unique_w.append(w)
+
+    cum_w = np.cumsum(np.asarray(unique_w, dtype=np.float64))
+    half = 0.5 * float(cum_w[-1])
+    pos = min(int(np.searchsorted(cum_w, half, side="left")), len(unique_vals) - 1)
+    if pos + 1 < len(unique_vals) and abs(float(cum_w[pos]) - half) <= 1e-12 * max(half, 1.0):
+        return 0.5 * (unique_vals[pos] + unique_vals[pos + 1])
+    return unique_vals[pos]
+
+
 def _fit_local_robust_reference(
     all_offsets_sorted: NDArray[np.float64],
     inlier_x: NDArray[np.float64],
@@ -222,22 +252,14 @@ def _fit_local_robust_reference(
         if slopes:
             slope_arr = np.asarray(slopes, dtype=np.float64)
             sw_arr = np.asarray(slope_weights, dtype=np.float64)
-            # Weighted median slope
-            s_ord = np.argsort(slope_arr)
-            cum_w = np.cumsum(sw_arr[s_ord])
-            med_pos = int(np.searchsorted(cum_w, 0.5 * cum_w[-1]))
-            med_pos = min(med_pos, slope_arr.size - 1)
-            local_slope = float(np.clip(slope_arr[s_ord[med_pos]], min_slowness, max_slowness))
+            med_slope = _weighted_median(slope_arr, sw_arr)
+            local_slope = float(np.clip(med_slope, min_slowness, max_slowness))
         else:
             local_slope = 0.0
 
         # Weighted median intercept around x0: t_i - local_slope * (x_i - x0)
         intercepts = nt - local_slope * (nx - x0)
-        i_ord = np.argsort(intercepts)
-        ic_w = np.cumsum(nw[i_ord])
-        i_pos = int(np.searchsorted(ic_w, 0.5 * ic_w[-1]))
-        i_pos = min(i_pos, intercepts.size - 1)
-        ref[idx] = float(intercepts[i_ord[i_pos]])
+        ref[idx] = _weighted_median(intercepts, nw)
 
     # Enforce offset monotonicity bounded below by min_slowness = 1 / max_velocity_m_s
     ref = _weighted_isotonic_min_slowness(

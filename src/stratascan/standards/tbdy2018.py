@@ -273,6 +273,21 @@ def build_tbdy2018_report(
         if w not in warnings_list:
             warnings_list.append(w)
 
+    if special_conditions is not None and (
+        special_conditions.soft_clay_thickness_m > 3.0
+        and special_conditions.soft_clay_plasticity_index is not None
+        and special_conditions.soft_clay_plasticity_index > 20.0
+        and special_conditions.soft_clay_water_content_pct is not None
+        and special_conditions.soft_clay_water_content_pct >= 40.0
+        and special_conditions.soft_clay_undrained_shear_kpa is None
+    ):
+        missing_cu_warn = (
+            "Soft clay > 3.0 m with PI > 20 and w >= 40% lacks undrained shear strength (cu); "
+            "laboratory cu < 25 kPa verification is required to rule out TBDY 2018 ZE."
+        )
+        if missing_cu_warn not in warnings_list:
+            warnings_list.append(missing_cu_warn)
+
     scope_warning = (
         "TBDY 2018 Table 16.1 classification is computed from surface seismic (Vs)30 only; "
         "borehole (N60)30 and (cu)30 criteria remain outside surface seismic scope and "

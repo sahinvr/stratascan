@@ -47,7 +47,7 @@ class RefractionConfig:
     n_layers: LayerCountMode = "auto"
     min_points_per_layer: int = 3
     min_velocity_contrast: float = 1.15
-    min_velocity_m_s: float = 80.0
+    min_velocity_m_s: float = 55.0
     max_velocity_m_s: float = 7000.0
     trigger_delay_s: float | None = None  # None estimates static t0 from direct wave
     bic_noise_floor_s: float = 0.0005  # 0.5 ms floor prevents overfitting discretization noise

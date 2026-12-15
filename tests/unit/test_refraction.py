@@ -216,3 +216,4 @@ def test_forward_refraction_and_config_reject_invalid_velocities() -> None:
             max_velocity_m_s=1100.0,
             min_velocity_contrast=1.2,
         )
+    assert RefractionConfig().min_velocity_m_s == pytest.approx(55.0)

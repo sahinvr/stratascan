@@ -25,6 +25,7 @@ logger = get_logger(__name__)
 DetrendMode = Literal["none", "constant", "linear"]
 NormalizationMode = Literal["none", "peak", "agc"]
 NotchMethod = Literal["harmonic", "iir"]
+WaveType = Literal["P", "SH"]
 
 
 @dataclass(frozen=True)
@@ -69,8 +70,8 @@ class PreprocessingConfig:
     bandpass_low_hz: float | None = 15.0
     bandpass_high_hz: float | None = 180.0
     bandpass_order: int = 2
-    # Default zero-phase (sosfiltfilt, low order) avoids causal group-delay pick bias.
-    zero_phase: bool = True
+    # Causal Butterworth bandpass avoids acausal ringing; Dual-Phase ML inspects both.
+    zero_phase: bool = False
 
     # Normalization mode: "peak" preserves pre-arrival SNR; "agc" equalizes time-varying gain
     normalization: NormalizationMode = "peak"
@@ -78,10 +79,20 @@ class PreprocessingConfig:
 
     # Channel QC thresholds
     dead_rms_ratio: float = 1e-4
+    unplugged_rms_ratio: float = 0.03
     corrupted_local_rms_factor: float = 4.0
     corrupted_global_rms_factor: float = 2.5
     corrupted_local_peak_factor: float = 5.0
     local_neighbor_radius: int = 2
+
+    @classmethod
+    def for_wave_type(cls, wave_type: WaveType) -> PreprocessingConfig:
+        """Return wave-type-calibrated causal preprocessing defaults for `P` or `SH`."""
+        if wave_type == "SH":
+            return cls(bandpass_low_hz=8.0, bandpass_high_hz=120.0, zero_phase=False)
+        if wave_type == "P":
+            return cls(bandpass_low_hz=15.0, bandpass_high_hz=180.0, zero_phase=False)
+        raise ValueError(f"Unsupported wave_type '{wave_type}'. Expected 'P' or 'SH'.")
 
     def __post_init__(self) -> None:
         if self.notch_freq_hz is not None and self.notch_freq_hz <= 0.0:
@@ -92,6 +103,8 @@ class PreprocessingConfig:
             raise ValueError("bandpass_low_hz must be strictly positive.")
         if self.bandpass_high_hz is not None and self.bandpass_high_hz <= 0.0:
             raise ValueError("bandpass_high_hz must be strictly positive.")
+        if not (0.0 <= self.unplugged_rms_ratio < 1.0):
+            raise ValueError("unplugged_rms_ratio must satisfy 0.0 <= ratio < 1.0.")
         if (
             self.bandpass_low_hz is not None
             and self.bandpass_high_hz is not None
@@ -391,21 +404,82 @@ def apply_agc(
     return result[0] if was_1d else result
 
 
+def _flag_corrupted_branch(
+    branch_indices: list[int],
+    *,
+    has_valid_offsets: bool,
+    trace_rms: NDArray[np.float64],
+    trace_peak: NDArray[np.float64],
+    trace_crest: NDArray[np.float64],
+    live_global_med_rms: float,
+    corrupted_local_rms_factor: float,
+    corrupted_global_rms_factor: float,
+    corrupted_local_peak_factor: float,
+    local_neighbor_radius: int,
+) -> set[int]:
+    """Run local/global corrupted-trace checks on a single ordered spread branch."""
+    flagged: set[int] = set()
+    if len(branch_indices) < 3:
+        return flagged
+
+    for pos, idx in enumerate(branch_indices):
+        lo = max(0, pos - local_neighbor_radius)
+        hi = min(len(branch_indices), pos + local_neighbor_radius + 1)
+        neighbors = [branch_indices[j] for j in range(lo, hi) if j != pos]
+        if not neighbors:
+            continue
+
+        local_med_rms = float(np.median(trace_rms[neighbors]))
+        local_med_peak = float(np.median(trace_peak[neighbors]))
+        local_med_crest = float(np.median(trace_crest[neighbors]))
+
+        is_rms_outlier = (
+            local_med_rms > 0.0
+            and trace_rms[idx] > corrupted_local_rms_factor * local_med_rms
+            and trace_rms[idx] > corrupted_global_rms_factor * live_global_med_rms
+        )
+        is_peak_outlier = (
+            local_med_peak > 0.0
+            and trace_peak[idx] > corrupted_local_peak_factor * local_med_peak
+            and trace_rms[idx] > 1.5 * local_med_rms
+        )
+
+        # Guard nearest-offset receiver on this branch against 1/r geometric decay
+        if pos == 0 and has_valid_offsets and (is_rms_outlier or is_peak_outlier):
+            next1, next2 = branch_indices[1], branch_indices[2]
+            smooth_decay = trace_rms[idx] > trace_rms[next1] >= trace_rms[next2]
+            spike_crest_anomaly = trace_crest[idx] > 1.6 * max(local_med_crest, 1.0)
+            extreme_rms = (
+                local_med_rms > 0.0
+                and trace_rms[idx] > 1.5 * corrupted_local_rms_factor * local_med_rms
+            )
+            if smooth_decay and not spike_crest_anomaly and not extreme_rms:
+                continue
+
+        if is_rms_outlier or is_peak_outlier:
+            flagged.add(idx)
+
+    return flagged
+
+
 def detect_faulty_channels(
     traces: NDArray[np.float64],
     *,
     offsets_m: NDArray[np.float64] | None = None,
+    signed_offsets_m: NDArray[np.float64] | None = None,
     dead_rms_ratio: float = 1e-4,
+    unplugged_rms_ratio: float = 0.03,
     corrupted_local_rms_factor: float = 4.0,
     corrupted_global_rms_factor: float = 2.5,
     corrupted_local_peak_factor: float = 5.0,
     local_neighbor_radius: int = 2,
 ) -> ChannelQCReport:
-    """Detect dead (flat/near-zero) and corrupted (spike/loud-noise/clipped) channels.
+    """Detect dead (flat/unplugged) and corrupted (spike/loud-noise/clipped) channels.
 
-    Uses offset-ordered local neighborhood median RMS and peak amplitudes alongside global
-    medians so smooth near-to-far 1/r geometric spreading decay does not trigger false
-    positives on the nearest-offset receiver.
+    Flags flat/zero traces (`dead_rms_ratio`) as well as unplugged ADC noise-floor traces
+    (`unplugged_rms_ratio` relative to spread median RMS), then checks corrupted traces per
+    signed spread branch so symmetric or split-spread geometries do not break the 1/r
+    near-offset geometric spreading guard.
     """
     arr, _ = _ensure_2d_float64(traces)
     n_traces = arr.shape[0]
@@ -419,11 +493,12 @@ def detect_faulty_channels(
 
     nonzero_rms = trace_rms[trace_ptp > 0.0]
     global_med_rms = float(np.median(nonzero_rms)) if nonzero_rms.size > 0 else 0.0
+    dead_threshold_ratio = max(dead_rms_ratio, unplugged_rms_ratio)
 
     dead_set: set[int] = set()
     for i in range(n_traces):
         if trace_ptp[i] == 0.0 or (
-            global_med_rms > 0.0 and trace_rms[i] <= dead_rms_ratio * global_med_rms
+            global_med_rms > 0.0 and trace_rms[i] <= dead_threshold_ratio * global_med_rms
         ):
             dead_set.add(i)
 
@@ -434,51 +509,50 @@ def detect_faulty_channels(
         and bool(np.all(np.isfinite(offsets_m[live_indices])))
         and len(live_indices) > 1
     )
-    if has_valid_offsets and offsets_m is not None:
-        live_indices = sorted(live_indices, key=lambda idx: float(offsets_m[idx]))
+    has_signed_offsets = (
+        signed_offsets_m is not None
+        and signed_offsets_m.shape == (n_traces,)
+        and bool(np.all(np.isfinite(signed_offsets_m[live_indices])))
+        and len(live_indices) > 1
+    )
 
     corrupted_set: set[int] = set()
-
     if len(live_indices) >= 3:
-        live_rms_vals = trace_rms[live_indices]
-        live_global_med_rms = float(np.median(live_rms_vals))
+        live_global_med_rms = float(np.median(trace_rms[live_indices]))
 
-        for pos, idx in enumerate(live_indices):
-            lo = max(0, pos - local_neighbor_radius)
-            hi = min(len(live_indices), pos + local_neighbor_radius + 1)
-            neighbors = [live_indices[j] for j in range(lo, hi) if j != pos]
-            if not neighbors:
-                continue
-
-            local_med_rms = float(np.median(trace_rms[neighbors]))
-            local_med_peak = float(np.median(trace_peak[neighbors]))
-            local_med_crest = float(np.median(trace_crest[neighbors]))
-
-            is_rms_outlier = (
-                local_med_rms > 0.0
-                and trace_rms[idx] > corrupted_local_rms_factor * local_med_rms
-                and trace_rms[idx] > corrupted_global_rms_factor * live_global_med_rms
-            )
-            is_peak_outlier = (
-                local_med_peak > 0.0
-                and trace_peak[idx] > corrupted_local_peak_factor * local_med_peak
-                and trace_rms[idx] > 1.5 * local_med_rms
-            )
-
-            # Guard nearest-offset receiver against natural 1/r geometric amplitude decay
-            if pos == 0 and has_valid_offsets and (is_rms_outlier or is_peak_outlier):
-                next1, next2 = live_indices[1], live_indices[2]
-                smooth_decay = trace_rms[idx] > trace_rms[next1] >= trace_rms[next2]
-                spike_crest_anomaly = trace_crest[idx] > 1.6 * max(local_med_crest, 1.0)
-                extreme_rms = (
-                    local_med_rms > 0.0
-                    and trace_rms[idx] > 1.5 * corrupted_local_rms_factor * local_med_rms
+        branches: list[list[int]] = []
+        if has_signed_offsets and signed_offsets_m is not None:
+            neg = [i for i in live_indices if float(signed_offsets_m[i]) < 0.0]
+            pos_side = [i for i in live_indices if float(signed_offsets_m[i]) >= 0.0]
+            if neg and pos_side:
+                branches.append(sorted(neg, key=lambda idx: abs(float(signed_offsets_m[idx]))))
+                branches.append(
+                    sorted(pos_side, key=lambda idx: abs(float(signed_offsets_m[idx])))
                 )
-                if smooth_decay and not spike_crest_anomaly and not extreme_rms:
-                    continue
+            else:
+                branches.append(
+                    sorted(live_indices, key=lambda idx: abs(float(signed_offsets_m[idx])))
+                )
+        elif has_valid_offsets and offsets_m is not None:
+            branches.append(sorted(live_indices, key=lambda idx: float(offsets_m[idx])))
+        else:
+            branches.append(live_indices)
 
-            if is_rms_outlier or is_peak_outlier:
-                corrupted_set.add(idx)
+        for branch in branches:
+            corrupted_set.update(
+                _flag_corrupted_branch(
+                    branch,
+                    has_valid_offsets=has_valid_offsets or has_signed_offsets,
+                    trace_rms=trace_rms,
+                    trace_peak=trace_peak,
+                    trace_crest=trace_crest,
+                    live_global_med_rms=live_global_med_rms,
+                    corrupted_local_rms_factor=corrupted_local_rms_factor,
+                    corrupted_global_rms_factor=corrupted_global_rms_factor,
+                    corrupted_local_peak_factor=corrupted_local_peak_factor,
+                    local_neighbor_radius=local_neighbor_radius,
+                )
+            )
 
     valid_mask = np.ones(n_traces, dtype=np.bool_)
     for idx in dead_set | corrupted_set:
@@ -500,10 +574,24 @@ def preprocess_gather(
     """Run channel QC, detrending, optional notch/bandpass filtering, and normalization."""
     cfg = config if config is not None else PreprocessingConfig()
 
+    signed_offsets: NDArray[np.float64] | None = None
+    if len(gather.trace_metadata) == gather.n_traces:
+        coords = [
+            float(m.receiver_x_m - m.source_x_m)
+            if (m.receiver_x_m is not None and m.source_x_m is not None)
+            else float("nan")
+            for m in gather.trace_metadata
+        ]
+        cand = np.asarray(coords, dtype=np.float64)
+        if np.all(np.isfinite(cand)):
+            signed_offsets = cand
+
     qc = detect_faulty_channels(
         gather.traces,
         offsets_m=gather.offsets_m,
+        signed_offsets_m=signed_offsets,
         dead_rms_ratio=cfg.dead_rms_ratio,
+        unplugged_rms_ratio=cfg.unplugged_rms_ratio,
         corrupted_local_rms_factor=cfg.corrupted_local_rms_factor,
         corrupted_global_rms_factor=cfg.corrupted_global_rms_factor,
         corrupted_local_peak_factor=cfg.corrupted_local_peak_factor,

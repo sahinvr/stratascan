@@ -288,6 +288,21 @@ def test_tbdy2018_very_thick_clay_requires_cu_lt_50_kpa() -> None:
     )
     assert res_soft.soil_class == TBDY2018SoilClass.ZF
 
+
+def test_tbdy2018_missing_soft_clay_cu_emits_warning() -> None:
+    """Soft clay > 3 m with PI > 20, w >= 40% and cu=None should emit explicit cu warning."""
+    vs30 = compute_vs30([VsLayer(thickness_m=30.0, vs_m_s=240.0)])
+    rep = build_tbdy2018_report(
+        vs30,
+        special_conditions=SiteSpecialConditions(
+            soft_clay_thickness_m=4.5,
+            soft_clay_plasticity_index=25.0,
+            soft_clay_water_content_pct=45.0,
+            soft_clay_undrained_shear_kpa=None,
+        ),
+    )
+    assert any("cu < 25 kPa" in w for w in rep.warnings)
+
     # cu >= 50 kPa -> stiff clay, does NOT trigger ZF
     res_stiff = classify_tbdy2018(
         260.0,

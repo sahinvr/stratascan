@@ -7,6 +7,7 @@ Computes the O(N) vectorized AIC curve inside an automatically focused arrival w
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 from numpy.typing import NDArray
@@ -16,6 +17,8 @@ from stratascan.io.reader import SeismicGather
 from stratascan.picking.base import PickResult
 from stratascan.picking.sta_lta import STALTAConfig, compute_sta_lta_curve
 
+WaveType = Literal["P", "SH"]
+
 
 @dataclass(frozen=True)
 class AICConfig:
@@ -23,6 +26,8 @@ class AICConfig:
 
     # Automatically focus window around the FIRST significant energy onset (avoiding ground roll)
     use_auto_window: bool = True
+    sta_window_s: float = 0.010
+    lta_window_s: float = 0.040
     envelope_window_s: float = 0.008
     pre_peak_window_s: float = 0.050
     post_peak_window_s: float = 0.018
@@ -34,7 +39,25 @@ class AICConfig:
     # Optional explicit search window `(start_s, end_s)` overriding automatic windowing
     search_window_s: tuple[float, float] | None = None
 
+    @classmethod
+    def for_wave_type(cls, wave_type: WaveType) -> AICConfig:
+        """Return wave-type-calibrated Maeda AIC windowing configuration."""
+        if wave_type == "SH":
+            return cls(
+                sta_window_s=0.020,
+                lta_window_s=0.080,
+                envelope_window_s=0.015,
+                pre_peak_window_s=0.080,
+                post_peak_window_s=0.030,
+                onset_trigger_threshold=6.0,
+            )
+        if wave_type == "P":
+            return cls()
+        raise ValueError(f"Unsupported wave_type '{wave_type}'. Expected 'P' or 'SH'.")
+
     def __post_init__(self) -> None:
+        if self.sta_window_s <= 0.0 or self.lta_window_s <= self.sta_window_s:
+            raise ValueError("Window bounds must satisfy 0 < sta_window_s < lta_window_s.")
         if self.envelope_window_s <= 0.0:
             raise ValueError("envelope_window_s must be strictly positive.")
         if self.pre_peak_window_s <= 0.0 or self.post_peak_window_s <= 0.0:
@@ -118,8 +141,8 @@ def _resolve_aic_window(
         return 0, n
 
     sta_cfg = STALTAConfig(
-        sta_window_s=0.010,
-        lta_window_s=0.040,
+        sta_window_s=cfg.sta_window_s,
+        lta_window_s=cfg.lta_window_s,
         min_lta_s=max(cfg.min_margin_s, 0.0025),
         water_level_ratio=0.25,
     )

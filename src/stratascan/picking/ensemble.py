@@ -217,6 +217,43 @@ def pick_gather_ensemble(
     manual_overrides_s: dict[int, float] | None = None,
 ) -> EnsemblePickResult:
     """Run hybrid STA/LTA + AIC + LightGBM picking with real pre-filter HIL & physics filtering."""
+    if gather.start_time_s != 0.0:
+        t0 = float(gather.start_time_s)
+        rel_overrides = (
+            {int(idx): float(t_val) - t0 for idx, t_val in manual_overrides_s.items()}
+            if manual_overrides_s is not None
+            else None
+        )
+        rel_res = pick_gather_ensemble(
+            replace(gather, start_time_s=0.0),
+            config=config,
+            ml_picker=ml_picker,
+            muted_indices=muted_indices,
+            manual_overrides_s=rel_overrides,
+        )
+        return replace(
+            rel_res,
+            pick_times_s=rel_res.pick_times_s + t0,
+            sta_lta_result=replace(
+                rel_res.sta_lta_result, pick_times_s=rel_res.sta_lta_result.pick_times_s + t0
+            ),
+            aic_result=replace(
+                rel_res.aic_result, pick_times_s=rel_res.aic_result.pick_times_s + t0
+            ),
+            ml_result=replace(
+                rel_res.ml_result,
+                picks=replace(
+                    rel_res.ml_result.picks,
+                    pick_times_s=rel_res.ml_result.picks.pick_times_s + t0,
+                ),
+            ),
+            physics_result=replace(
+                rel_res.physics_result,
+                filtered_times_s=rel_res.physics_result.filtered_times_s + t0,
+                reference_curve_s=rel_res.physics_result.reference_curve_s + t0,
+            ),
+        )
+
     cfg = config if config is not None else EnsembleConfig()
     sta_cfg = (
         cfg.sta_lta_config

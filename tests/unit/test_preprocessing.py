@@ -239,3 +239,19 @@ def test_causal_iir_notch_and_near_offset_qc_protection() -> None:
     qc = detect_faulty_channels(traces, offsets_m=offsets)
     assert 0 not in qc.corrupted_indices
     assert bool(qc.valid_mask[0]) is True
+
+
+def test_real_field_shot10_qc_catches_unplugged_channels_and_preserves_near_trace() -> None:
+    """Split-spread real-field shot10 QC must kill unplugged ch 21..23 and keep live ch 20."""
+    from pathlib import Path
+
+    from stratascan.io.reader import read_seismic_file
+
+    shot10 = Path("data/sample/refrapy_ex2_shot10.dat")
+    gather = read_seismic_file(shot10)
+    prep = preprocess_gather(gather, PreprocessingConfig.for_wave_type("P"))
+    assert prep.qc.dead_indices == (21, 22, 23)
+    assert prep.qc.corrupted_indices == ()
+    assert bool(prep.qc.valid_mask[20]) is True
+    assert PreprocessingConfig.for_wave_type("SH").bandpass_low_hz == pytest.approx(8.0)
+    assert PreprocessingConfig.for_wave_type("SH").zero_phase is False
