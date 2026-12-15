@@ -49,9 +49,12 @@ stratascan/
 │   ├── logging.py              # Structured logging (structlog)
 │   ├── io/
 │   │   ├── reader.py           # ObsPy SEG-2 / SEG-Y loader & header validation
-│   │   └── synthetic.py        # Realistic synthetic gather generator (SNR, 50Hz noise, dead traces)
+│   │   ├── synthetic.py        # Realistic synthetic gather generator (SNR, 50Hz noise, dead traces)
+│   │   ├── interop.py          # PyGIMLi/Refrapy .sgt & SeisImager pick export + Geopsy/MASW Vs(z) import
+│   │   └── session.py          # Tamper-evident .stratascan.json project audit manifest (SHA-256)
 │   ├── preprocessing/
-│   │   └── filters.py          # Detrend, bandpass filter, AGC/peak normalization, dead-trace check
+│   │   ├── filters.py          # Detrend, bandpass filter, AGC/peak normalization, dead-trace check
+│   │   └── polarity.py         # SH +/- reverse-polarity stacking (S+ - S-)/2 for P-leakage cancellation
 │   ├── picking/
 │   │   ├── sta_lta.py          # Classic STA/LTA baseline
 │   │   ├── aic.py              # Akaike Information Criterion baseline
@@ -61,12 +64,13 @@ stratascan/
 │   │   └── ensemble.py         # Consensus picker + confidence score (high / medium / low)
 │   ├── modeling/
 │   │   ├── refraction.py       # Pure NumPy/SciPy t-x slope-intercept / crossover (1D delay diagnostic) 1-3 layer model
+│   │   ├── survey_line.py      # Multi-shot SurveyLine reciprocal QC (t_AB ~ t_BA) & Hagedoorn Plus-Minus dipping inversion
 │   │   └── vs30.py             # Harmonic-mean Vs30 calculator & MASW dispersion interface
 │   ├── standards/
-│   │   └── tbdy2018.py         # Deterministic TBDY 2018 soil class (ZA-ZF) & structured report schema
+│   │   └── tbdy2018.py         # Deterministic TBDY 2018 Table 16.1 (Vs30, (N60)30, (cu)30, ZF/ZE) & report schema
 │   ├── api/
 │   │   ├── main.py             # FastAPI app, /health, centralized error handlers
-│   │   ├── routes.py           # /api/v1/pick, /spectrum, /model, /report, /report/pdf endpoints
+│   │   ├── routes.py           # /api/v1/pick, /pick/sh-polarity, /spectrum, /model, /model/survey-line, /report, /report/pdf, /interop/*
 │   │   └── schemas.py          # Pydantic request/response contracts
 │   ├── viz/
 │   │   ├── spectral.py         # Average FFT power spectrum & single-trace STFT spectrogram
@@ -105,10 +109,11 @@ stratascan/
 - **TBDY 2018 Table 16.1 Thresholds (100% Deterministic):**
   - `ZA`: $V_{s30} > 1500\text{ m/s}$
   - `ZB`: $760 < V_{s30} \le 1500\text{ m/s}$
-  - `ZC`: $360 < V_{s30} \le 760\text{ m/s}$
-  - `ZD`: $180 \le V_{s30} \le 360\text{ m/s}$
-  - `ZE`: $V_{s30} < 180\text{ m/s}$ (or >3 m soft clay with $PI > 20$, $w \ge 40\%$, $c_u < 25\text{ kPa}$)
+  - `ZC`: $360 < V_{s30} \le 760\text{ m/s}$, $(N_{60})_{30} > 50$, or $(c_u)_{30} > 250\text{ kPa}$
+  - `ZD`: $180 \le V_{s30} \le 360\text{ m/s}$, $15 \le (N_{60})_{30} \le 50$, or $70 \le (c_u)_{30} \le 250\text{ kPa}$
+  - `ZE`: $V_{s30} < 180\text{ m/s}$, $(N_{60})_{30} < 15$, $(c_u)_{30} < 70\text{ kPa}$ (or >3 m soft clay with $PI > 20$, $w \ge 40\%$, $c_u < 25\text{ kPa}$)
   - `ZF`: Mandatory site-specific geotechnical study triggered by liquefaction potential, sensitive/collapsible clay, >3 m peat/organic clay, >8 m high-plasticity ($PI > 50$) clay, or >35 m soft-to-medium clay.
+  - When borehole $(N_{60})_{30}$ and/or $(c_u)_{30}$ are supplied alongside $V_{s30}$, the conservative worst-case class (`ZE > ZD > ZC > ZB > ZA`, with `ZF` overriding all) governs and `governing_parameter` + divergence warnings are recorded.
 
 ### 5.4 Synthetic Benchmark & Data Leakage Prevention
 - **Realistic Field Degradations:** 2–25 dB variable SNR, causal Ricker and minimum-phase (Berlage) wavelets, 50 Hz mains hum (with 3rd harmonic), random dead/corrupted channels, and far-offset geometric + anelastic attenuation, paired with exact analytical multi-layer refraction ground truth.

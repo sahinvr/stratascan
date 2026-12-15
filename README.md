@@ -172,6 +172,18 @@ Evaluated across both bundled MIT Refrapy Ex2 SEG-2 shots (`45` human `.sgt` pic
 
 > **Transparent Finding:** On relatively clean real-field SEG-2 shots (`Ex2 Shot 1 & Shot 10`), production Causal-Bandpass Classical `AIC+Physics` (`2.50 ms` combined MAE, `42.0 ms` API latency via ML bypass) outperforms `Hybrid+Physics` (`3.08 ms`). On `Shot 10` split-spread, fixing `t0=0` lets both `AIC+Physics` and `Hybrid+Physics` recover all 3 layers accurately, whereas `t0=auto` collapses L1–L2 in `Hybrid+Physics` (`[792.2, 1598.5]`). Users can switch `picker_mode` (`hybrid`, `aic_physics`, `sta_lta_physics`) and `t0` directly in the workstation; when `median(|t_ml - t_aic|) > 4.0 ms`, the XAI card automatically recommends trying `aic_physics`.
 
+#### Expanded 4-Site Real-Field Generalization Summary (20 Shots, 453 Human GT Traces, MIT Datasets)
+
+Zero real-field waveforms were used in training; evaluated across 4 independent open-source MIT refraction sites (`Refrapy Ex1`, `graphSEG2 FG2019`, `Refrapy Ex2` all 9 shots, and `graphSEG2 Ex` 3 aligned shots):
+
+| Site (Sampling / Shots) | GT Traces | `STA/LTA` | `AIC` | `LightGBM` | `AIC+Physics` | `Hybrid+Physics` | Best Mode |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `Refrapy Ex1` (8 kHz · 5 shots) | 120 | 2.66 ms | 2.91 ms | 2.41 ms | 2.22 ms | **1.53 ms** (`76.7%` ≤2ms) | **Hybrid+Physics** |
+| `graphSEG2 FG2019` (16 kHz · 3 shots) | 72 | 3.74 ms | 4.86 ms | 3.43 ms | 1.80 ms | **1.77 ms** (`70.8%` ≤2ms) | **Hybrid+Physics** |
+| `Refrapy Ex2` (4 kHz · 9 shots) | 207 | 11.49 ms | 16.41 ms | 8.21 ms | **3.37 ms** | 3.89 ms | **AIC+Physics** |
+| `graphSEG2 Ex` (8 kHz · 3 shots) | 54 | 1.33 ms | 3.91 ms | 5.29 ms | 3.31 ms | 4.83 ms | STA/LTA+Physics (`3.15 ms`) |
+| **Grand Total (4 Sites · 20 Shots)** | **453** | **6.69 ms** | **9.50 ms** | **5.57 ms** | **2.81 ms** (`85.8%` ≤5ms) | **3.04 ms** (`51.0%` ≤2ms) | **AIC+Physics / Hybrid+Physics** |
+
 ### 5. Measured FastAPI Latency & GZip Wire Size
 
 Measured locally on v0.3.1 via FastAPI `TestClient` (15 iterations after 2 warmup runs — 8–10 iterations for heavy `4000×24` SEG-2 — with dedicated `P` & `SH` LightGBM models preloaded in `app.state` and `GZipMiddleware` active):
@@ -257,10 +269,14 @@ docker run --rm -p 7860:7860 stratascan-demo /app/scripts/start_demo.sh
 | :--- | :--- |
 | `GET /health` | Service liveness & per-wave LightGBM readiness (`models_loaded`: `P` & `SH`) |
 | `POST /api/v1/pick` | First-break picking (`picker_mode`: `hybrid`, `aic_physics`, `sta_lta_physics`) via SEG-2/SEG-Y upload (`multipart/form-data`) or JSON preset/synthetic request, with `manual_overrides_ms` & `muted_traces` |
+| `POST /api/v1/pick/sh-polarity` | Dual-shot SH `+/-` polarity reversal stacking `(S+ - S-) / 2` with trigger-lag alignment to cancel common-mode P-wave leakage |
 | `POST /api/v1/spectrum` | Raw vs. processed average FFT power spectra + single-trace STFT spectrogram |
 | `POST /api/v1/model` | 1–3 layer refraction velocity-depth inversion + harmonic $V_{s30}$ (enforcing `P` vs. `SH` integrity) |
-| `POST /api/v1/report` | Deterministic TBDY 2018 JSON (`TBDY2018Report`) + Markdown summary |
-| `POST /api/v1/report/pdf` | Printable 1–2 page bilingual (EN/TR) engineering PDF (`application/pdf`) |
+| `POST /api/v1/model/survey-line` | Multi-shot `SurveyLine` reciprocal traveltime QC (`t_AB ≈ t_BA`) + dipping-layer Hagedoorn Plus-Minus 2D refractor inversion |
+| `POST /api/v1/report` | Deterministic TBDY 2018 Table 16.1 JSON (`TBDY2018Report`, supporting `Vs30`, `(N60)30`, `(cu)30`, `ZF`/`ZE`) + Markdown summary |
+| `POST /api/v1/report/pdf` | Printable 1–2 page bilingual (EN/TR) engineering PDF (`application/pdf`) with optional `.stratascan.json` SHA-256 `audit_digest` footer |
+| `POST /api/v1/interop/export-picks` | Export picked arrival times as PyGIMLi/Refrapy `.sgt` or SeisImager Pickwin/Plotrefa tabular format |
+| `POST /api/v1/interop/import-vs-profile` | Import external Geopsy/MASW/borehole `Vs(z)` profiles directly into harmonic $V_{s30}$ & deterministic TBDY 2018 reporting |
 
 Quick `curl` test against a running API:
 
@@ -284,11 +300,11 @@ stratascan/
 ├── models/                         # Dedicated LightGBM P (836 KB) & SH (825 KB) native .txt + .meta.json models
 ├── benchmarks/run_benchmark.py     # Leakage-free seed=42/43/44/45, causal ablation & --real-field suite
 ├── src/stratascan/
-│   ├── io/                         # ObsPy SEG-2/SEG-Y reader (pre-trigger trim) & synthetic generator
-│   ├── preprocessing/              # Quiet-weighted 50/60 Hz notch, dual-phase BP, AGC, channel QC
+│   ├── io/                         # ObsPy SEG-2/SEG-Y reader, synthetic generator, .sgt/SeisImager/Geopsy interop, .stratascan.json audit trail
+│   ├── preprocessing/              # Quiet-weighted 50/60 Hz notch, dual-phase BP, AGC, channel QC, SH +/- polarity stacking
 │   ├── picking/                    # STA/LTA, Maeda AIC, 35-feat AIC-free LightGBM, LOESS physics filter, ensemble
-│   ├── modeling/                   # 1–3 layer refraction inversion & harmonic Vs30
-│   ├── standards/                  # Deterministic TBDY 2018 Table 16.1 engine & Pydantic schema
+│   ├── modeling/                   # 1–3 layer 1D refraction, multi-shot SurveyLine/Hagedoorn Plus-Minus dipping inversion & harmonic Vs30
+│   ├── standards/                  # Deterministic TBDY 2018 Table 16.1 engine (Vs30, (N60)30, (cu)30, ZF/ZE) & Pydantic schema
 │   ├── viz/                        # Plotly seismogram/XAI/t-x, Matplotlib 300 DPI PNG, fpdf2 PDF
 │   ├── api/                        # Decoupled FastAPI v1 (GZip + threadpool + structlog)
 │   └── ui/                         # Thin-client bilingual (EN/TR) Streamlit workstation
