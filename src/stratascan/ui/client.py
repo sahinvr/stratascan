@@ -156,3 +156,64 @@ class StrataScanAPIClient:
             raise APIConnectionError(
                 f"Cannot reach StrataScan API at {self.base_url}: {exc}"
             ) from exc
+
+    def export_picks(self, payload: dict[str, Any]) -> str:
+        """Call `POST /api/v1/interop/export-picks` and return `.sgt` or SeisImager text."""
+        try:
+            with self._make_client() as client:
+                resp = client.post("/api/v1/interop/export-picks", json=payload)
+            if resp.status_code >= 400:
+                self._handle_response(resp)
+            return resp.text
+        except httpx.RequestError as exc:
+            raise APIConnectionError(
+                f"Cannot reach StrataScan API at {self.base_url}: {exc}"
+            ) from exc
+
+    def import_vs_profile(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Call `POST /api/v1/interop/import-vs-profile` for external Geopsy/MASW Vs(z)."""
+        try:
+            with self._make_client() as client:
+                resp = client.post("/api/v1/interop/import-vs-profile", json=payload)
+            return self._handle_response(resp)
+        except httpx.RequestError as exc:
+            raise APIConnectionError(
+                f"Cannot reach StrataScan API at {self.base_url}: {exc}"
+            ) from exc
+
+    def pick_sh_polarity(
+        self,
+        *,
+        pos_bytes: bytes,
+        pos_filename: str,
+        neg_bytes: bytes,
+        neg_filename: str,
+        options: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Call `POST /api/v1/pick/sh-polarity` with forward (S+) and reverse (S-) shots."""
+        try:
+            with self._make_client() as client:
+                resp = client.post(
+                    "/api/v1/pick/sh-polarity",
+                    files={
+                        "pos_file": (pos_filename, pos_bytes, "application/octet-stream"),
+                        "neg_file": (neg_filename, neg_bytes, "application/octet-stream"),
+                    },
+                    data={"options": json.dumps(options or {})},
+                )
+            return self._handle_response(resp)
+        except httpx.RequestError as exc:
+            raise APIConnectionError(
+                f"Cannot reach StrataScan API at {self.base_url}: {exc}"
+            ) from exc
+
+    def survey_line(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Call `POST /api/v1/model/survey-line` for reciprocal QC and Hagedoorn Plus-Minus."""
+        try:
+            with self._make_client() as client:
+                resp = client.post("/api/v1/model/survey-line", json=payload)
+            return self._handle_response(resp)
+        except httpx.RequestError as exc:
+            raise APIConnectionError(
+                f"Cannot reach StrataScan API at {self.base_url}: {exc}"
+            ) from exc

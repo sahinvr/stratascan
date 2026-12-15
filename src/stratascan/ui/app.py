@@ -21,6 +21,7 @@ import streamlit as st
 from numpy.typing import NDArray
 
 from stratascan.io.reader import GatherFormat, SeismicGather, TraceMetadata
+from stratascan.io.session import build_project_session, compute_bytes_sha256
 from stratascan.modeling.refraction import RefractionModel, VelocityLayer, WaveType
 from stratascan.modeling.vs30 import ExtrapolationMethod, Vs30Result
 from stratascan.picking.base import PickResult
@@ -795,6 +796,10 @@ def main() -> None:
     ze_pi_raw = float(st.session_state.get("cond_ze_pi", 0.0))
     ze_w_raw = float(st.session_state.get("cond_ze_w", 0.0))
     ze_cu_raw = float(st.session_state.get("cond_ze_cu", 0.0))
+    n60_30_raw = float(st.session_state.get("cond_n60_30", 0.0))
+    cu_30_raw = float(st.session_state.get("cond_cu_30", 0.0))
+    n60_30_val: float | None = n60_30_raw if n60_30_raw > 0.0 else None
+    cu_30_val: float | None = cu_30_raw if cu_30_raw > 0.0 else None
     special_conds: dict[str, Any] = {
         "liquefaction_potential": bool(st.session_state.get("cond_liq", False)),
         "collapsible_or_sensitive_clay": bool(st.session_state.get("cond_col", False)),
@@ -890,6 +895,8 @@ def main() -> None:
                         "layers": vs_layers_payload,
                         "is_measured_vs": bool(m_resp["is_measured_vs"]),
                         "is_empirical_estimate": bool(m_resp["is_empirical_estimate"]),
+                        "n60_30": n60_30_val,
+                        "cu_30_kpa": cu_30_val,
                         "special_conditions": special_conds,
                     }
                 )
@@ -928,12 +935,13 @@ def main() -> None:
     else:
         tbdy_badge_lbl = "—"
 
-    tab1, tab2, tab3, tab4 = st.tabs(
+    tab1, tab2, tab3, tab4, tab5 = st.tabs(
         [
             t("tab_seismogram", lang, picked=picked_cnt, total=n_traces),
             t("tab_spectrum", lang, notch=notch_badge),
             t("tab_model", lang, status=tbdy_badge_lbl),
             t("tab_export", lang),
+            t("tab_advanced", lang),
         ]
     )
 
@@ -1369,6 +1377,12 @@ def main() -> None:
                     sc2.number_input(
                         t("cond_soft35_cu", lang), min_value=0.0, step=5.0, key="cond_soft35_cu"
                     )
+                    sc1.number_input(
+                        t("cond_n60_30", lang), min_value=0.0, step=1.0, key="cond_n60_30"
+                    )
+                    sc2.number_input(
+                        t("cond_cu_30", lang), min_value=0.0, step=5.0, key="cond_cu_30"
+                    )
 
     # =========================================================================
     # TAB 4: Report & Export
@@ -1427,6 +1441,35 @@ def main() -> None:
             type="primary",
             key="btn_generate_exports",
         )
+        # Build verifiable .stratascan.json audit manifest (B4)
+        input_sha = compute_bytes_sha256(
+            upload_bytes if upload_bytes is not None else source_signature.encode("utf-8")
+        )
+        audit_session = build_project_session(
+            input_filename=str(active_pick["source_name"]),
+            input_sha256=input_sha,
+            site_id=site_id_val,
+            wave_type=wave_type,
+            picker_mode=picker_mode,
+            filters=filters_dict,
+            manual_overrides_ms=overrides,
+            muted_traces=muted,
+            model_summary=(
+                {
+                    "n_layers": current_model["n_layers"],
+                    "rmse_ms": current_model["rmse_ms"],
+                    "resolved_depth_m": current_model["resolved_depth_m"],
+                }
+                if current_model is not None
+                else {}
+            ),
+            tbdy_soil_class=(
+                str(current_report["report"]["classification"]["soil_class"])
+                if current_report is not None
+                else None
+            ),
+        )
+
         if trigger_export:
             if png_bytes is None:
                 png_bytes = export_gather_png(
@@ -1467,7 +1510,10 @@ def main() -> None:
                         "tbdy_report": (
                             current_report["report"] if current_report is not None else None
                         ),
+                        "n60_30": n60_30_val,
+                        "cu_30_kpa": cu_30_val,
                         "special_conditions": special_conds if current_report is not None else {},
+                        "audit_digest": audit_session.audit_sha256,
                         "seismogram_png_b64": base64.b64encode(png_bytes).decode("ascii"),
                     }
                     pdf_bytes = client.report_pdf(pdf_payload)
@@ -1482,7 +1528,7 @@ def main() -> None:
         if png_bytes is None:
             st.info(t("exports_lazy_hint", lang))
 
-        dl1, dl2, dl3, dl4, dl5 = st.columns(5)
+        dl1, dl2, dl3, dl4, dl5, dl6 = st.columns(6)
         if pdf_bytes is not None:
             dl1.download_button(
                 t("dl_pdf", lang),
@@ -1533,6 +1579,13 @@ def main() -> None:
             mime="text/csv",
             use_container_width=True,
         )
+        dl6.download_button(
+            t("dl_audit", lang),
+            data=audit_session.to_json().encode("utf-8"),
+            file_name=f"{site_id_val}.stratascan.json",
+            mime="application/json",
+            use_container_width=True,
+        )
 
         if current_report is not None:
             st.markdown(f"##### {t('md_preview', lang)}")
@@ -1542,6 +1595,146 @@ def main() -> None:
 
         st.markdown(f"##### {t('csv_preview', lang)}")
         st.code(csv_text, language="csv")
+
+    # =========================================================================
+    # TAB 5: Advanced & Interop (B1 Ecosystem · B2 SH +/- · B3 SurveyLine)
+    # =========================================================================
+    with tab5:
+        with st.expander(t("adv_b1_title", lang), expanded=True):
+            b1_c1, b1_c2 = st.columns(2)
+            with b1_c1:
+                exp_fmt = st.radio(
+                    "Export Format", options=["sgt", "seisimager"], horizontal=True, key="b1_fmt"
+                )
+                if st.button("Generate Export", key="b1_exp_btn"):
+                    rx_list = [
+                        float(p["offset_m"])
+                        if p.get("offset_m") is not None
+                        else float(p["trace_index"]) * 4.0
+                        for p in active_pick["picks"]
+                    ]
+                    tt_list = [
+                        float(p["final_pick_ms"]) if p.get("final_pick_ms") is not None else None
+                        for p in active_pick["picks"]
+                    ]
+                    try:
+                        exp_txt = client.export_picks(
+                            {
+                                "format": exp_fmt,
+                                "shots": [
+                                    {
+                                        "shot_x_m": 0.0,
+                                        "receiver_x_m": rx_list,
+                                        "pick_times_ms": tt_list,
+                                    }
+                                ],
+                            }
+                        )
+                        st.session_state["b1_export_txt"] = exp_txt
+                    except (APIConnectionError, APIRequestError) as exc:
+                        st.error(str(exc))
+                if st.session_state.get("b1_export_txt"):
+                    ext = "sgt" if exp_fmt == "sgt" else "txt"
+                    st.download_button(
+                        f"Download .{ext}",
+                        data=str(st.session_state["b1_export_txt"]).encode("utf-8"),
+                        file_name=f"{site_id_val}_picks.{ext}",
+                        mime="text/plain",
+                    )
+                    st.code(str(st.session_state["b1_export_txt"])[:1200], language="text")
+            with b1_c2:
+                default_vs_txt = "thickness_m,vs_m_s\n5.0,220.0\n25.0,450.0\n0.0,900.0"
+                vs_txt = st.text_area(
+                    "Geopsy / MASW / Borehole Vs(z) Profile",
+                    value=default_vs_txt,
+                    height=130,
+                    key="b1_vs_txt",
+                )
+                if st.button("Compute Vs30 & TBDY 2018", key="b1_imp_btn"):
+                    try:
+                        imp_res = client.import_vs_profile(
+                            {
+                                "site_id": site_id_val,
+                                "profile_text": vs_txt,
+                                "n60_30": n60_30_val,
+                                "cu_30_kpa": cu_30_val,
+                                "special_conditions": special_conds,
+                            }
+                        )
+                        st.success(
+                            f"Vs30 = {imp_res['report']['vs30_m_s']:.1f} m/s · "
+                            f"Class: {imp_res['report']['classification']['soil_class']} "
+                            f"({imp_res['detected_format']})"
+                        )
+                        st.markdown(imp_res["markdown_summary"])
+                    except (APIConnectionError, APIRequestError) as exc:
+                        st.error(str(exc))
+
+        with st.expander(t("adv_b2_title", lang), expanded=False):
+            p_up = st.file_uploader("Forward SH Shot (S+)", type=["sgy", "segy", "sg2", "dat"])
+            n_up = st.file_uploader("Reverse SH Shot (S-)", type=["sgy", "segy", "sg2", "dat"])
+            if p_up is not None and n_up is not None and st.button("Stack & Pick SH", key="b2_btn"):
+                try:
+                    pol_res = client.pick_sh_polarity(
+                        pos_bytes=p_up.getvalue(),
+                        pos_filename=p_up.name,
+                        neg_bytes=n_up.getvalue(),
+                        neg_filename=n_up.name,
+                        options={"picker_mode": picker_mode, "filters": filters_dict},
+                    )
+                    st.success(f"Stacked {pol_res['n_traces']} traces ({pol_res['source_name']}).")
+                    st.dataframe(pd.DataFrame(pol_res["picks"]), use_container_width=True)
+                except (APIConnectionError, APIRequestError) as exc:
+                    st.error(str(exc))
+
+        with st.expander(t("adv_b3_title", lang), expanded=False):
+            sample_line = json.dumps(
+                {
+                    "wave_type": "P",
+                    "reciprocal_tolerance_ms": 2.0,
+                    "shots": [
+                        {
+                            "shot_id": "S_FWD",
+                            "shot_x_m": 0.0,
+                            "receiver_x_m": [4, 12, 20, 28, 36, 44, 52, 60, 68, 76, 84, 92],
+                            "pick_times_ms": [8, 24, 40, 56, 61, 65, 69, 73, 77, 81, 85, 89],
+                        },
+                        {
+                            "shot_id": "S_REV",
+                            "shot_x_m": 96.0,
+                            "receiver_x_m": [4, 12, 20, 28, 36, 44, 52, 60, 68, 76, 84, 92],
+                            "pick_times_ms": [89, 85, 81, 77, 73, 69, 65, 61, 56, 40, 24, 8],
+                        },
+                    ],
+                },
+                indent=2,
+            )
+            line_json = st.text_area("SurveyLine JSON", value=sample_line, height=180, key="b3_in")
+            if st.button("Run Reciprocal QC & Plus-Minus", key="b3_btn"):
+                try:
+                    sl_res = client.survey_line(json.loads(line_json))
+                    st.dataframe(pd.DataFrame(sl_res["reciprocal_qc"]), use_container_width=True)
+                    pm = sl_res.get("plus_minus")
+                    if pm is not None:
+                        st.success(
+                            f"V1 = {pm['v1_m_s']:.1f} m/s · "
+                            f"V2_true = {pm['v2_true_m_s']:.1f} m/s · "
+                            f"Dip = {pm['dip_angle_deg']:.2f}° · "
+                            f"Mean Depth = {pm['mean_depth_m']:.2f} m"
+                        )
+                        st.dataframe(
+                            pd.DataFrame(
+                                {
+                                    "x_m": pm["receiver_x_m"],
+                                    "depth_m": pm["refractor_depths_m"],
+                                    "t_plus_ms": pm["t_plus_ms"],
+                                    "t_minus_ms": pm["t_minus_ms"],
+                                }
+                            ),
+                            use_container_width=True,
+                        )
+                except (ValueError, APIConnectionError, APIRequestError) as exc:
+                    st.error(str(exc))
 
 
 if __name__ == "__main__":

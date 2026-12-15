@@ -28,6 +28,14 @@ def test_api_client_success_endpoints_and_picker_mode() -> None:
             return httpx.Response(200, json={"report": {}, "markdown_summary": "# ok"})
         if request.url.path == "/api/v1/report/pdf":
             return httpx.Response(200, content=b"%PDF-1.4\n%%EOF")
+        if request.url.path == "/api/v1/interop/export-picks":
+            return httpx.Response(200, text="2 # shot/geophone points\n0.0 0.0\n")
+        if request.url.path == "/api/v1/interop/import-vs-profile":
+            return httpx.Response(200, json={"detected_format": "csv", "report": {"vs30_m_s": 380}})
+        if request.url.path == "/api/v1/pick/sh-polarity":
+            return httpx.Response(200, json={"source_name": "sh_stack", "n_traces": 12})
+        if request.url.path == "/api/v1/model/survey-line":
+            return httpx.Response(200, json={"reciprocal_qc": [], "plus_minus": None})
         return httpx.Response(404, json={"message": "not found", "error_code": "not_found"})
 
     client = StrataScanAPIClient(
@@ -61,6 +69,16 @@ def test_api_client_success_endpoints_and_picker_mode() -> None:
     assert client.model({"wave_type": "SH"})["wave_type"] == "SH"
     assert client.report({"vs30_m_s": 350.0})["markdown_summary"] == "# ok"
     assert client.report_pdf({"site_id": "S1"}).startswith(b"%PDF-")
+    assert "shot/geophone" in client.export_picks({"format": "sgt", "shots": []})
+    assert client.import_vs_profile({"profile_text": "5,200"})["detected_format"] == "csv"
+    pol = client.pick_sh_polarity(
+        pos_bytes=b"POS",
+        pos_filename="p.sg2",
+        neg_bytes=b"NEG",
+        neg_filename="n.sg2",
+    )
+    assert pol["n_traces"] == 12
+    assert client.survey_line({"shots": []})["reciprocal_qc"] == []
 
 
 def test_api_client_error_mapping() -> None:
@@ -101,6 +119,16 @@ def test_api_client_error_mapping() -> None:
 
     with pytest.raises(APIConnectionError):
         client.report({"vs30_m_s": 300.0})
+    with pytest.raises(APIConnectionError):
+        client.export_picks({"format": "sgt", "shots": []})
+    with pytest.raises(APIConnectionError):
+        client.import_vs_profile({"profile_text": "5,200"})
+    with pytest.raises(APIConnectionError):
+        client.pick_sh_polarity(
+            pos_bytes=b"P", pos_filename="p.sg2", neg_bytes=b"N", neg_filename="n.sg2"
+        )
+    with pytest.raises(APIConnectionError):
+        client.survey_line({"shots": []})
 
     with pytest.raises(APIConnectionError):
         StrataScanAPIClient(
