@@ -56,7 +56,7 @@ stratascan/
 │   │   ├── sta_lta.py          # Classic STA/LTA baseline
 │   │   ├── aic.py              # Akaike Information Criterion baseline
 │   │   ├── features.py         # Sliding-window feature extraction for ML
-│   │   ├── ml_picker.py        # LightGBM (or lightweight 1D-CNN) picker
+│   │   ├── ml_picker.py        # 35-feature AIC-free LightGBM picker
 │   │   ├── physics_filter.py   # Offset-monotonicity & spatial coherence outlier filter
 │   │   └── ensemble.py         # Consensus picker + confidence score (high / medium / low)
 │   ├── modeling/
@@ -66,13 +66,18 @@ stratascan/
 │   │   └── tbdy2018.py         # Deterministic TBDY 2018 soil class (ZA-ZF) & structured report schema
 │   ├── api/
 │   │   ├── main.py             # FastAPI app, /health, centralized error handlers
-│   │   ├── routes.py           # /api/v1/pick, /spectrum, /model, /report endpoints
+│   │   ├── routes.py           # /api/v1/pick, /spectrum, /model, /report, /report/pdf endpoints
 │   │   └── schemas.py          # Pydantic request/response contracts
 │   ├── viz/
 │   │   ├── spectral.py         # Average FFT power spectrum & single-trace STFT spectrogram
-│   │   └── seismic_plots.py    # Plotly seismograms, XAI panels, t-x/velocity plots, 300 DPI PNG
+│   │   ├── static_plots.py     # Plotly-free headless 300 DPI PNG exporters (Matplotlib Agg)
+│   │   ├── seismic_plots.py    # Plotly seismograms, XAI panels, t-x/velocity plots
+│   │   └── pdf_report.py       # Pure-Python fpdf2 + DejaVuSans bilingual PDF generator
 │   └── ui/
-│       └── app.py              # Streamlit + Plotly Human-in-the-Loop dashboard
+│       ├── app.py              # Streamlit + Plotly Human-in-the-Loop dashboard
+│       ├── client.py           # Typed httpx API client (StrataScanAPIClient)
+│       ├── components.py       # HTML badges, XAI cards, QC ribbon, HIL delta, CSV export
+│       └── i18n.py             # Bilingual (EN/TR) translation catalog
 ├── benchmarks/
 │   └── run_benchmark.py        # Evaluates STA/LTA vs AIC vs LightGBM vs Hybrid+Physics
 └── tests/
@@ -120,7 +125,7 @@ stratascan/
   - `POST /api/v1/model`: Fits 1–3 layer refraction velocity-depth model and computes $V_{s30}$ (enforcing `P` vs. `SH` integrity).
   - `POST /api/v1/report`: Produces deterministic TBDY 2018 JSON (`TBDY2018Report`) and Markdown summary report.
   - `POST /api/v1/report/pdf`: Produces a printable 1–2 page bilingual (EN/TR) geotechnical & seismic PDF engineering report (`application/pdf`) via pure-Python `fpdf2` + bundled `DejaVuSans` Unicode typography.
-  - Centralized JSON error schema (`400`, `422`, `500`), `GZipMiddleware` compression, non-blocking `run_in_threadpool` compute, and `structlog` request telemetry (`X-Request-ID`).
+  - Centralized JSON error schema (`400`, `404`, `413`, `422`, `500`, `503`), `MaxBodySizeMiddleware`, `GZipMiddleware` compression, non-blocking `run_in_threadpool` compute, and `structlog` request telemetry (`X-Request-ID`).
 - **Seismic Visualization (`src/stratascan/viz/`):**
   - Standard geophysical orientation: **`t = 0` at top**, time increasing downward; depth increasing downward.
   - Interactive Plotly modes (Wiggle + Variable Area, p98-clipped Bipolar Seismic Density, Hybrid, confidence-coded pick overlays, single-trace XAI panel, $t$–$x$ + 2D velocity-depth cross-section with 30 m $V_{s30}$ reference line), headless 300 DPI Matplotlib PNG export, and printable bilingual engineering PDF export (`pdf_report.py`).

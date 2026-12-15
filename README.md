@@ -56,9 +56,9 @@ Pure NumPy/SciPy 1–3 layer slope-intercept / crossover inversion (with a 1D de
 ![StrataScan SH Velocity Model and TBDY 2018 Gauge](docs/assets/ui_sh_tbdy_gauge.png)
 
 ### 3. Synthetic-to-Field (dev-ref) Verification vs. Human Expert GT & 2-Page PDF Export
-Headless Matplotlib Agg high-resolution rendering with soft-clipped (`tanh`) display gain—keeping `0–70 ms` pre-arrival silence crisp while revealing the faint (`0.8–3.8%` peak) far-offset refracted head waves alongside the **Refrapy Human Expert GT** curve (`AIC+Physics`: **MAE = 1.41 ms · RMSE = 1.97 ms**; `Hybrid+Physics`: **MAE = 2.96 ms · RMSE = 4.77 ms**). Both seismogram and 2D velocity-depth figures embed directly into a pure-Python `fpdf2` + `DejaVuSans` 2-page printable English/Turkish PDF engineering report.
+Headless Matplotlib Agg high-resolution rendering with soft-clipped (`tanh`) display gain—keeping `0–70 ms` pre-arrival silence crisp while revealing the faint (`0.8–3.8%` peak) far-offset refracted head waves with overlaid **STA/LTA**, **Maeda AIC**, and confidence-coded **Hybrid+Physics** final picks (evaluated against Refrapy `.sgt` Human Expert GT: `AIC+Physics` **MAE = 1.41 ms · RMSE = 1.97 ms**; `Hybrid+Physics` **MAE = 2.96 ms · RMSE = 4.77 ms**). Both seismogram and 2D velocity-depth figures embed directly into a pure-Python `fpdf2` + `DejaVuSans` 2-page printable English/Turkish PDF engineering report.
 
-![StrataScan Synthetic-to-Field vs Human Expert GT](docs/assets/seismogram_300dpi.png)
+![StrataScan Real-Field Processed Seismogram and Algorithm Overlays](docs/assets/seismogram_300dpi.png)
 
 ---
 
@@ -253,8 +253,8 @@ docker run --rm -p 7860:7860 stratascan-demo /app/scripts/start_demo.sh
 
 | Method & Endpoint | Description |
 | :--- | :--- |
-| `GET /health` | Service liveness & LightGBM model readiness check |
-| `POST /api/v1/pick` | Hybrid+Physics picking via SEG-2/SEG-Y upload (`multipart/form-data`) or JSON preset/synthetic request, with `manual_overrides_ms` & `muted_traces` |
+| `GET /health` | Service liveness & per-wave LightGBM readiness (`models_loaded`: `P` & `SH`) |
+| `POST /api/v1/pick` | First-break picking (`picker_mode`: `hybrid`, `aic_physics`, `sta_lta_physics`) via SEG-2/SEG-Y upload (`multipart/form-data`) or JSON preset/synthetic request, with `manual_overrides_ms` & `muted_traces` |
 | `POST /api/v1/spectrum` | Raw vs. processed average FFT power spectra + single-trace STFT spectrogram |
 | `POST /api/v1/model` | 1–3 layer refraction velocity-depth inversion + harmonic $V_{s30}$ (enforcing `P` vs. `SH` integrity) |
 | `POST /api/v1/report` | Deterministic TBDY 2018 JSON (`TBDY2018Report`) + Markdown summary |
@@ -276,7 +276,7 @@ curl -s -X POST http://127.0.0.1:8000/api/v1/pick \
 stratascan/
 ├── .github/workflows/ci.yml        # GitHub Actions CI (3.11/3.12, ruff, mypy, pytest >=80%, wheel isolation, docker-smoke)
 ├── .streamlit/config.toml          # Technical light seismic workstation theme
-├── Dockerfile & docker-compose.yml # Multi-stage non-root python:3.11-slim + libgomp1 + HEALTHCHECK
+├── Dockerfile & docker-compose.yml # Multi-target (api/ui/demo) non-root python:3.11-slim + libgomp1 + HEALTHCHECK
 ├── scripts/start_demo.sh           # Single-container launcher for Spaces / Render
 ├── data/sample/                    # Bundled SEG-Y, Refrapy Ex2 Shot 1 & Shot 10 SEG-2 + .sgt (<900 KB) + ATTRIBUTION.md
 ├── models/                         # Dedicated LightGBM P (836 KB) & SH (825 KB) native .txt + .meta.json models
