@@ -22,6 +22,9 @@ from starlette.datastructures import UploadFile
 
 from stratascan import __version__
 from stratascan.api.schemas import (
+    ExportPicksRequest,
+    ExternalVsImportRequest,
+    ExternalVsImportResponse,
     FilterParams,
     HealthResponse,
     ModelLayerSchema,
@@ -38,8 +41,15 @@ from stratascan.api.schemas import (
     SyntheticPresetParams,
     TracePickItem,
     Vs30Response,
+    VsLayerInput,
 )
 from stratascan.config import Settings
+from stratascan.io.interop import (
+    ShotPickRecord,
+    export_seisimager_picks,
+    export_sgt_picks,
+    parse_external_vs_profile,
+)
 from stratascan.io.reader import (
     SeismicGather,
     SeismicValidationError,
@@ -1124,4 +1134,70 @@ async def generate_pdf_report_endpoint(
         content=pdf_bytes,
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.post("/api/v1/interop/export-picks", tags=["interop"])
+async def export_picks_interop_endpoint(payload: ExportPicksRequest) -> Response:
+    """Export picks to PyGIMLi/Refrapy `.sgt` or SeisImager/Pickwin tabular text."""
+    if payload.format == "seisimager":
+        first = payload.shots[0]
+        text = export_seisimager_picks(
+            first.shot_x_m,
+            first.receiver_x_m,
+            [(t / 1000.0) if t is not None else None for t in first.pick_times_ms],
+        )
+        return Response(
+            content=text.encode("utf-8"),
+            media_type="text/plain; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="stratascan_seisimager.txt"'},
+        )
+
+    records = [
+        ShotPickRecord(
+            shot_x_m=s.shot_x_m,
+            shot_y_m=s.shot_y_m,
+            receiver_x_m=tuple(s.receiver_x_m),
+            receiver_y_m=tuple(s.receiver_y_m) if s.receiver_y_m is not None else None,
+            pick_times_s=tuple((t / 1000.0) if t is not None else None for t in s.pick_times_ms),
+        )
+        for s in payload.shots
+    ]
+    sgt_text = export_sgt_picks(records)
+    return Response(
+        content=sgt_text.encode("utf-8"),
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="stratascan_picks.sgt"'},
+    )
+
+
+@router.post(
+    "/api/v1/interop/import-vs-profile",
+    response_model=ExternalVsImportResponse,
+    tags=["interop"],
+)
+async def import_external_vs_profile_endpoint(
+    payload: ExternalVsImportRequest,
+) -> ExternalVsImportResponse:
+    """Parse external Geopsy/MASW/borehole `Vs(z)` profile and produce TBDY 2018 report."""
+    parsed = parse_external_vs_profile(payload.profile_text, source_label=payload.source_label)
+    vs30_res = compute_vs30(
+        list(parsed.layers),
+        is_measured_vs=payload.is_measured_vs,
+        is_empirical_estimate=payload.is_empirical_estimate,
+    )
+    report = build_tbdy2018_report(
+        vs30_res,
+        special_conditions=payload.special_conditions,
+        site_id=payload.site_id,
+    )
+    return ExternalVsImportResponse(
+        detected_format=parsed.detected_format,
+        n_layers=len(parsed.layers),
+        layers=[
+            VsLayerInput(thickness_m=ly.thickness_m, vs_m_s=ly.vs_m_s) for ly in parsed.layers
+        ],
+        warnings=list(parsed.warnings),
+        report=report,
+        markdown_summary=_render_markdown_report(report),
     )

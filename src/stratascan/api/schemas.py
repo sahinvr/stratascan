@@ -349,3 +349,50 @@ class PDFReportRequest(BaseModel):
     tbdy_report: TBDY2018Report | None = None
     special_conditions: SiteSpecialConditions = Field(default_factory=SiteSpecialConditions)
     seismogram_png_b64: str | None = Field(default=None, max_length=10_000_000)
+
+
+class ShotPicksInput(BaseModel):
+    """Single-shot geophone positions and first-break times (ms) for `.sgt` / SeisImager export."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    shot_x_m: float
+    shot_y_m: float = 0.0
+    receiver_x_m: list[float] = Field(min_length=1, max_length=4096)
+    receiver_y_m: list[float] | None = Field(default=None, max_length=4096)
+    pick_times_ms: list[float | None] = Field(min_length=1, max_length=4096)
+
+
+class ExportPicksRequest(BaseModel):
+    """Request contract for `POST /api/v1/interop/export-picks` (`.sgt` or SeisImager)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    format: Literal["sgt", "seisimager"] = "sgt"
+    shots: list[ShotPicksInput] = Field(min_length=1, max_length=128)
+
+
+class ExternalVsImportRequest(BaseModel):
+    """Request contract for `POST /api/v1/interop/import-vs-profile` (Geopsy/MASW -> TBDY)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    site_id: str = Field(default="SITE-01", max_length=128)
+    source_label: str = Field(default="geopsy_masw_vs", max_length=128)
+    profile_text: str = Field(min_length=3, max_length=65536)
+    is_measured_vs: bool = True
+    is_empirical_estimate: bool = False
+    special_conditions: SiteSpecialConditions = Field(default_factory=SiteSpecialConditions)
+
+
+class ExternalVsImportResponse(BaseModel):
+    """Parsed external `Vs(z)` profile + deterministic TBDY 2018 JSON & Markdown report."""
+
+    model_config = ConfigDict(frozen=True)
+
+    detected_format: str
+    n_layers: int
+    layers: list[VsLayerInput]
+    warnings: list[str]
+    report: TBDY2018Report
+    markdown_summary: str
