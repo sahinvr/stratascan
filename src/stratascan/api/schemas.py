@@ -396,3 +396,72 @@ class ExternalVsImportResponse(BaseModel):
     warnings: list[str]
     report: TBDY2018Report
     markdown_summary: str
+
+
+class SurveyLineShotInput(BaseModel):
+    """Single shot along a multi-shot survey line for reciprocal QC & Plus-Minus inversion."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    shot_id: str = Field(min_length=1, max_length=64)
+    shot_x_m: float
+    receiver_x_m: list[float] = Field(min_length=3, max_length=4096)
+    pick_times_ms: list[float | None] = Field(min_length=3, max_length=4096)
+
+
+class SurveyLineRequest(BaseModel):
+    """Request contract for `POST /api/v1/model/survey-line`."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
+
+    wave_type: WaveType = "P"
+    shots: list[SurveyLineShotInput] = Field(min_length=2, max_length=64)
+    reciprocal_tolerance_ms: float = Field(default=2.0, gt=0.0, le=50.0)
+    run_plus_minus: bool = True
+    v1_m_s: float | None = Field(default=None, gt=0.0)
+
+
+class ReciprocalPairSchema(BaseModel):
+    """Reciprocal time QC check result for a pair of shots."""
+
+    model_config = ConfigDict(frozen=True)
+
+    shot_a_id: str
+    shot_b_id: str
+    shot_a_x_m: float
+    shot_b_x_m: float
+    t_ab_ms: float
+    t_ba_ms: float
+    diff_ms: float
+    passed: bool
+
+
+class PlusMinusResponseSchema(BaseModel):
+    """Hagedoorn Plus-Minus dipping-layer inversion output."""
+
+    model_config = ConfigDict(frozen=True)
+
+    wave_type: WaveType
+    forward_shot_id: str
+    reverse_shot_id: str
+    v1_m_s: float
+    v2_true_m_s: float
+    v2_apparent_fwd_m_s: float
+    v2_apparent_rev_m_s: float
+    estimated_dip_deg: float
+    reciprocal_time_ms: float
+    reciprocal_diff_ms: float
+    geophone_x_m: list[float]
+    depth_profile_m: list[float]
+    warnings: list[str]
+
+
+class SurveyLineResponse(BaseModel):
+    """Response payload for `POST /api/v1/model/survey-line`."""
+
+    model_config = ConfigDict(frozen=True)
+
+    n_shots: int
+    reciprocal_checks: list[ReciprocalPairSchema]
+    plus_minus: PlusMinusResponseSchema | None = None
+    warnings: list[str] = Field(default_factory=list)

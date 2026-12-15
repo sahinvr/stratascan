@@ -12,6 +12,13 @@ from stratascan.modeling.refraction import (
     fit_refraction_model,
     forward_refraction_traveltimes,
 )
+from stratascan.modeling.survey_line import (
+    LineShot,
+    PlusMinusModel,
+    ReciprocalPairQC,
+    check_reciprocal_times,
+    invert_plus_minus,
+)
 from stratascan.modeling.vs30 import (
     DispersionCurve,
     ExtrapolationMethod,
@@ -26,6 +33,9 @@ __all__ = [
     "DispersionCurve",
     "ExtrapolationMethod",
     "LayerCountMode",
+    "LineShot",
+    "PlusMinusModel",
+    "ReciprocalPairQC",
     "RefractionConfig",
     "RefractionModel",
     "VelocityLayer",
@@ -33,9 +43,11 @@ __all__ = [
     "Vs30Result",
     "VsLayer",
     "WaveType",
+    "check_reciprocal_times",
     "compute_vs30",
     "compute_vs30_from_refraction_model",
     "estimate_vs_from_vp",
     "fit_refraction_model",
     "forward_refraction_traveltimes",
+    "invert_plus_minus",
 ]

@@ -33,11 +33,15 @@ from stratascan.api.schemas import (
     PDFReportRequest,
     PickRequest,
     PickResponse,
+    PlusMinusResponseSchema,
+    ReciprocalPairSchema,
     ReportRequest,
     ReportResponse,
     SampleDatasetName,
     SpectrumRequest,
     SpectrumResponse,
+    SurveyLineRequest,
+    SurveyLineResponse,
     SyntheticPresetParams,
     TracePickItem,
     Vs30Response,
@@ -62,6 +66,11 @@ from stratascan.modeling.refraction import (
     WaveType,
     estimate_vs_from_vp,
     fit_refraction_model,
+)
+from stratascan.modeling.survey_line import (
+    LineShot,
+    check_reciprocal_times,
+    invert_plus_minus,
 )
 from stratascan.modeling.vs30 import (
     Vs30LayerContribution,
@@ -1316,4 +1325,78 @@ async def import_external_vs_profile_endpoint(
         warnings=list(parsed.warnings),
         report=report,
         markdown_summary=_render_markdown_report(report),
+    )
+
+
+@router.post(
+    "/api/v1/model/survey-line",
+    response_model=SurveyLineResponse,
+    tags=["modeling"],
+)
+async def model_survey_line_endpoint(payload: SurveyLineRequest) -> SurveyLineResponse:
+    """Run multi-shot reciprocal time QC (`t_AB ≈ t_BA`) and optional Hagedoorn Plus-Minus."""
+    line_shots = [
+        LineShot(
+            shot_id=s.shot_id,
+            shot_x_m=s.shot_x_m,
+            receiver_x_m=np.asarray(s.receiver_x_m, dtype=np.float64),
+            pick_times_s=np.asarray(
+                [(t / 1000.0) if t is not None else float("nan") for t in s.pick_times_ms],
+                dtype=np.float64,
+            ),
+        )
+        for s in payload.shots
+    ]
+    rec_pairs = check_reciprocal_times(
+        line_shots,
+        tolerance_ms=payload.reciprocal_tolerance_ms,
+    )
+    pm_schema: PlusMinusResponseSchema | None = None
+    warns: list[str] = []
+
+    if payload.run_plus_minus:
+        sorted_shots = sorted(line_shots, key=lambda s: s.shot_x_m)
+        try:
+            pm = invert_plus_minus(
+                sorted_shots[0],
+                sorted_shots[-1],
+                wave_type=payload.wave_type,
+                v1_m_s=payload.v1_m_s,
+            )
+            pm_schema = PlusMinusResponseSchema(
+                wave_type=pm.wave_type,
+                forward_shot_id=pm.forward_shot_id,
+                reverse_shot_id=pm.reverse_shot_id,
+                v1_m_s=pm.v1_m_s,
+                v2_true_m_s=pm.v2_true_m_s,
+                v2_apparent_fwd_m_s=pm.v2_apparent_fwd_m_s,
+                v2_apparent_rev_m_s=pm.v2_apparent_rev_m_s,
+                estimated_dip_deg=pm.estimated_dip_deg,
+                reciprocal_time_ms=pm.reciprocal_time_ms,
+                reciprocal_diff_ms=pm.reciprocal_diff_ms,
+                geophone_x_m=[round(float(x), 3) for x in pm.geophone_x_m],
+                depth_profile_m=[round(float(z), 3) for z in pm.depth_profile_m],
+                warnings=list(pm.warnings),
+            )
+            warns.extend(pm.warnings)
+        except ValueError as exc:
+            warns.append(f"Plus-Minus inversion skipped: {exc}")
+
+    return SurveyLineResponse(
+        n_shots=len(line_shots),
+        reciprocal_checks=[
+            ReciprocalPairSchema(
+                shot_a_id=p.shot_a_id,
+                shot_b_id=p.shot_b_id,
+                shot_a_x_m=p.shot_a_x_m,
+                shot_b_x_m=p.shot_b_x_m,
+                t_ab_ms=round(p.t_ab_ms, 3),
+                t_ba_ms=round(p.t_ba_ms, 3),
+                diff_ms=round(p.diff_ms, 3),
+                passed=p.passed,
+            )
+            for p in rec_pairs
+        ],
+        plus_minus=pm_schema,
+        warnings=warns,
     )
