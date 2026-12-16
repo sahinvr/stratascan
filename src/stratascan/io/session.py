@@ -35,7 +35,7 @@ def _canonical_body_sha256(body: dict[str, Any]) -> str:
 class ProjectSession(BaseModel):
     """Tamper-evident `.stratascan.json` geotechnical project audit manifest."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
     schema_version: str = "1.0"
     stratascan_version: str = __version__

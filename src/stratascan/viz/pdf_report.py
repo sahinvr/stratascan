@@ -125,7 +125,8 @@ class _StrataScanPDF(FPDF):
             )
         )
         if self._audit_digest:
-            footer_left = f"{footer_left} · Audit SHA256:{self._audit_digest[:12]}"
+            safe_dig = _safe_text(self._audit_digest[:12])
+            footer_left = f"{footer_left} · Audit SHA256:{safe_dig}"
         self.cell(150.0, 5.0, footer_left, align="L")
         page_lbl = (
             f"Sayfa {self.page_no()}/{{nb}}"
@@ -382,8 +383,13 @@ def build_engineering_pdf_report(data: PDFReportInput) -> bytes:
         r, g, b = _CLASS_RGB.get(soil_code, (30, 64, 175))
 
         desc = cls.description_tr if data.lang == "tr" else cls.description_en
+        extra_borehole = ""
+        if cls.n60_30 is not None:
+            extra_borehole += f" · (N60)30={cls.n60_30:.1f}"
+        if cls.cu_30_kpa is not None:
+            extra_borehole += f" · (cu)30={cls.cu_30_kpa:.1f} kPa"
         desc_text = _safe_text(
-            f"Vs30 = {rep.vs30_m_s:.1f} m/s · {cls.vs30_threshold_rule} · {desc}"
+            f"Vs30 = {rep.vs30_m_s:.1f} m/s{extra_borehole} · {cls.vs30_threshold_rule} · {desc}"
         )
         extrap_str = (
             lbl["extrap_yes"].format(m=rep.extrapolated_thickness_m)

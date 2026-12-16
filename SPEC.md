@@ -126,10 +126,13 @@ stratascan/
 - **Decoupled FastAPI v1 Backend (`src/stratascan/api/`):**
   - `GET /health`: Service & ML model readiness check.
   - `POST /api/v1/pick`: Accepts SEG-2/SEG-Y file upload (`multipart/form-data`) or JSON sample/synthetic request, filter settings, and optional manual pick overrides.
+  - `POST /api/v1/pick/sh-polarity`: Combines dual-shot opposite-polarity SH blows (`file_pos`, `file_neg`) via `(S+ - S-)/2` with lag alignment and picks first breaks.
   - `POST /api/v1/spectrum`: Returns raw vs. processed average FFT power spectra and single-trace STFT spectrogram arrays.
   - `POST /api/v1/model`: Fits 1–3 layer refraction velocity-depth model and computes $V_{s30}$ (enforcing `P` vs. `SH` integrity).
-  - `POST /api/v1/report`: Produces deterministic TBDY 2018 JSON (`TBDY2018Report`) and Markdown summary report.
-  - `POST /api/v1/report/pdf`: Produces a printable 1–2 page bilingual (EN/TR) geotechnical & seismic PDF engineering report (`application/pdf`) via pure-Python `fpdf2` + bundled `DejaVuSans` Unicode typography.
+  - `POST /api/v1/model/survey-line`: Runs multi-shot reciprocal QC (`t_AB ≈ t_BA`) and dipping-layer Hagedoorn Plus-Minus 2D inversion.
+  - `POST /api/v1/report`: Produces deterministic TBDY 2018 Table 16.1 JSON (`TBDY2018Report`, supporting `Vs30`, `(N60)30`, `(cu)30`, `ZF`/`ZE`) and Markdown summary report.
+  - `POST /api/v1/report/pdf`: Produces a printable 1–2 page bilingual (EN/TR) geotechnical & seismic PDF engineering report (`application/pdf`) via pure-Python `fpdf2` + bundled `DejaVuSans` Unicode typography with optional SHA-256 `audit_digest` footer.
+  - `POST /api/v1/interop/export-picks` & `POST /api/v1/interop/import-vs-profile`: Export `.sgt`/SeisImager picks and import external Geopsy/MASW/borehole `Vs(z)` profiles into TBDY 2018.
   - Centralized JSON error schema (`400`, `404`, `413`, `422`, `500`, `503`), `MaxBodySizeMiddleware`, `GZipMiddleware` compression, non-blocking `run_in_threadpool` compute, and `structlog` request telemetry (`X-Request-ID`).
 - **Seismic Visualization (`src/stratascan/viz/`):**
   - Standard geophysical orientation: **`t = 0` at top**, time increasing downward; depth increasing downward.

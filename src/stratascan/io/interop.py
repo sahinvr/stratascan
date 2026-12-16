@@ -48,16 +48,22 @@ def export_sgt_picks(
     if not shots:
         raise ValueError("At least one shot is required to export `.sgt` picks.")
 
-    sensors: list[tuple[float, float]] = []
+    if coord_tol_m <= 0.0:
+        raise ValueError("coord_tol_m must be strictly positive.")
 
-    def _register_sensor(x: float, y: float) -> int:
-        for idx, (sx, sy) in enumerate(sensors):
-            if abs(sx - x) <= coord_tol_m and abs(sy - y) <= coord_tol_m:
-                return idx
-        sensors.append((float(x), float(y)))
-        return len(sensors) - 1
+    # O(1) spatial hash grid avoids O(N^2) sensor deduplication DoS on large lines
+    sensor_grid: dict[tuple[int, int], tuple[float, float]] = {}
 
-    raw_measurements: list[tuple[float, float, float, float, float]] = []
+    def _quant_key(x: float, y: float) -> tuple[int, int]:
+        return (round(float(x) / coord_tol_m), round(float(y) / coord_tol_m))
+
+    def _register_sensor(x: float, y: float) -> tuple[int, int]:
+        key = _quant_key(x, y)
+        if key not in sensor_grid:
+            sensor_grid[key] = (float(x), float(y))
+        return key
+
+    raw_measurements: list[tuple[tuple[int, int], tuple[int, int], float]] = []
     for shot in shots:
         if len(shot.receiver_x_m) != len(shot.pick_times_s):
             raise ValueError("receiver_x_m and pick_times_s must have matching lengths.")
@@ -69,32 +75,27 @@ def export_sgt_picks(
         if len(ry_seq) != len(shot.receiver_x_m):
             raise ValueError("receiver_y_m length must match receiver_x_m.")
 
-        _register_sensor(shot.shot_x_m, shot.shot_y_m)
+        s_key = _register_sensor(shot.shot_x_m, shot.shot_y_m)
         for rx, ry, t_s in zip(shot.receiver_x_m, ry_seq, shot.pick_times_s, strict=True):
-            _register_sensor(rx, ry)
+            g_key = _register_sensor(rx, ry)
             if t_s is not None and math.isfinite(t_s) and t_s >= 0.0:
-                raw_measurements.append((shot.shot_x_m, shot.shot_y_m, rx, ry, float(t_s)))
+                raw_measurements.append((s_key, g_key, float(t_s)))
 
     if not raw_measurements:
         raise ValueError("No finite non-negative first-break picks available for `.sgt` export.")
 
     # Sort unique sensors by (x, y) for clean Refrapy / PyGIMLi compatibility
-    sensors.sort(key=lambda pt: (pt[0], pt[1]))
+    sorted_items = sorted(sensor_grid.items(), key=lambda kv: (kv[1][0], kv[1][1]))
+    key_to_id = {key: idx + 1 for idx, (key, _) in enumerate(sorted_items)}
 
-    def _find_id(x: float, y: float) -> int:
-        for idx, (sx, sy) in enumerate(sensors):
-            if abs(sx - x) <= coord_tol_m and abs(sy - y) <= coord_tol_m:
-                return idx + 1  # 1-based SGT sensor index
-        raise ValueError(f"Unregistered sensor coordinate ({x}, {y}).")
-
-    lines: list[str] = [f"{len(sensors)} # shot/geophone points", "#x y"]
-    for sx, sy in sensors:
+    lines: list[str] = [f"{len(sorted_items)} # shot/geophone points", "#x y"]
+    for _, (sx, sy) in sorted_items:
         lines.append(f"{sx:.3f} {sy:.3f}")
 
     meas_rows: list[str] = []
-    for sx, sy, rx, ry, t_s in raw_measurements:
-        s_id = _find_id(sx, sy)
-        g_id = _find_id(rx, ry)
+    for s_key, g_key, t_s in raw_measurements:
+        s_id = key_to_id[s_key]
+        g_id = key_to_id[g_key]
         if s_id == g_id:
             continue
         meas_rows.append(f"{s_id} {g_id} {t_s:.6f}")
@@ -136,6 +137,8 @@ def _parse_optional_positive(token: str) -> float | None:
     if cleaned in ("", "-", "none", "null", "inf", "infinity", "halfspace", "half-space"):
         return None
     val = float(cleaned)
+    if math.isnan(val):
+        raise ValueError(f"NaN depth/thickness value '{token}' is invalid.")
     if not math.isfinite(val):
         return None
     if val == 0.0:
@@ -191,8 +194,16 @@ def parse_external_vs_profile(
             if not data_rows:
                 header_tokens = [p.strip().lower() for p in parts]
                 continue
-            # Allow final half-space row starting with "-", "inf", or "none"
-            if parts[0].strip().lower() not in ("-", "inf", "infinity", "none", "halfspace"):
+            # Allow final half-space row starting with "-", "inf", "none", "null", "half-space"
+            if parts[0].strip().lower() not in (
+                "-",
+                "inf",
+                "infinity",
+                "none",
+                "null",
+                "halfspace",
+                "half-space",
+            ):
                 raise ValueError(f"Unparseable numeric row in Vs profile: '{raw_line}'") from None
 
         data_rows.append(parts)
@@ -209,6 +220,11 @@ def parse_external_vs_profile(
         except ValueError:
             pass
 
+    if len(data_rows) > 128:
+        raise ValueError(
+            f"External Vs(z) profile exceeds maximum allowed 128 layers (got {len(data_rows)})."
+        )
+
     col_counts = {len(r) for r in data_rows}
     if len(col_counts) > 1:
         raise ValueError(f"Inconsistent column counts across Vs profile rows: {sorted(col_counts)}")
@@ -219,17 +235,45 @@ def parse_external_vs_profile(
     detected: VsProfileFormat
 
     if ncols >= 4:
-        detected = "geopsy_4col"
-        for idx, row in enumerate(data_rows):
-            thick = _parse_optional_positive(row[0])
-            vs_val = float(row[2])
-            if not math.isfinite(vs_val) or vs_val <= 0.0:
-                raise ValueError(f"Row {idx + 1}: Vs must be finite and > 0, got {row[2]!r}.")
-            if thick is None and idx < len(data_rows) - 1:
-                raise ValueError(
-                    f"Row {idx + 1}: zero/infinite half-space thickness is only valid on last row."
-                )
-            layers.append(VsLayer(thickness_m=thick, vs_m_s=vs_val))
+        # Guard SPEC 5.1: distinguish borehole (top, bottom, Vp, Vs) from Geopsy (h, Vp, Vs, rho)
+        hdr_has_depth = any(k in tok for tok in header_tokens for k in ("top", "bottom", "z_top"))
+        hdr_vs_col3 = len(header_tokens) >= 4 and "vs" in header_tokens[3]
+        if hdr_has_depth and hdr_vs_col3:
+            detected = "depth_range_vs"
+            for idx, row in enumerate(data_rows):
+                top = float(row[0])
+                bot = _parse_optional_positive(row[1])
+                vs_val = float(row[3])
+                if not math.isfinite(top) or top < 0.0:
+                    raise ValueError(f"Row {idx + 1}: invalid top depth {row[0]!r}.")
+                if not math.isfinite(vs_val) or vs_val <= 0.0:
+                    raise ValueError(f"Row {idx + 1}: Vs must be finite and > 0, got {row[3]!r}.")
+                thick = None if bot is None else bot - top
+                if thick is not None and thick <= 0.0:
+                    raise ValueError(f"Row {idx + 1}: bottom depth must exceed top depth.")
+                layers.append(VsLayer(thickness_m=thick, vs_m_s=vs_val))
+        else:
+            detected = "geopsy_4col"
+            for idx, row in enumerate(data_rows):
+                thick = _parse_optional_positive(row[0])
+                vp_val = float(row[1])
+                vs_val = float(row[2])
+                if not math.isfinite(vp_val) or vp_val <= 0.0:
+                    raise ValueError(f"Row {idx + 1}: Vp must be finite and > 0, got {row[1]!r}.")
+                if not math.isfinite(vs_val) or vs_val <= 0.0:
+                    raise ValueError(f"Row {idx + 1}: Vs must be finite and > 0, got {row[2]!r}.")
+                if vp_val <= vs_val:
+                    raise ValueError(
+                        f"Row {idx + 1}: Geopsy 4-column format expects (h, Vp, Vs, rho) with "
+                        f"Vp > Vs, got Vp={vp_val:.1f} <= Vs={vs_val:.1f}. Provide headers if "
+                        "using (top, bottom, Vp, Vs)."
+                    )
+                if thick is None and idx < len(data_rows) - 1:
+                    raise ValueError(
+                        f"Row {idx + 1}: zero/infinite half-space thickness is only valid on "
+                        "last row."
+                    )
+                layers.append(VsLayer(thickness_m=thick, vs_m_s=vs_val))
     elif ncols == 3:
         detected = "depth_range_vs"
         prev_bot = 0.0

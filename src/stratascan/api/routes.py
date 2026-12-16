@@ -378,16 +378,25 @@ def _render_markdown_report(report: TBDY2018Report) -> str:
         "",
         f"- **Site ID:** {report.site_id or 'Unspecified'}",
         f"- **Local Soil Class:** **{cls.soil_class.value}** (`{cls.vs30_threshold_rule}`)",
+        f"- **Governing Parameter:** `{cls.governing_parameter}`",
         f"- **Description (TR):** {cls.description_tr}",
         f"- **Description (EN):** {cls.description_en}",
         f"- **Vs30:** `{report.vs30_m_s:.1f} m/s` "
-        f"(Resolved depth: `{report.resolved_depth_m:.1f} m`)",
+        f"(Base: `{cls.base_vs30_class.value}`, Depth: `{report.resolved_depth_m:.1f} m`)",
         f"- **Extrapolated to 30 m:** `{'Yes' if report.extrapolated_to_30m else 'No'}` "
         f"(`{report.extrapolation_method}`, `+{report.extrapolated_thickness_m:.1f} m`)",
         f"- **Compliance Status:** `{report.code_compliance_status}`",
         f"- **Site-Specific Study Required (ZF):** "
         f"`{'YES' if cls.requires_site_specific_study else 'NO'}`",
     ]
+    if cls.n60_30 is not None:
+        n60_cls = cls.n60_30_class.value if cls.n60_30_class is not None else "-"
+        lines.append(f"- **Borehole (N60)30:** `{cls.n60_30:.1f}` (Table 16.1 class: `{n60_cls}`)")
+    if cls.cu_30_kpa is not None:
+        cu_cls = cls.cu_30_class.value if cls.cu_30_class is not None else "-"
+        lines.append(
+            f"- **Borehole (cu)30:** `{cls.cu_30_kpa:.1f} kPa` (Table 16.1 class: `{cu_cls}`)"
+        )
     if report.layers:
         lines.extend(
             [
@@ -619,6 +628,8 @@ async def pick_sh_polarity_pair(request: Request) -> PickResponse:
         if isinstance(raw_options, str) and raw_options.strip():
             try:
                 opts_payload = _parse_json_strict(raw_options)
+                if not isinstance(opts_payload, dict):
+                    raise ValueError("options must be a JSON object.")
                 opts = PickRequest.model_validate({**opts_payload, "wave_type": "SH"})
             except (json.JSONDecodeError, ValueError) as exc:
                 raise HTTPException(
@@ -1278,7 +1289,8 @@ async def export_picks_interop_endpoint(payload: ExportPicksRequest) -> Response
     """Export picks to PyGIMLi/Refrapy `.sgt` or SeisImager/Pickwin tabular text."""
     if payload.format == "seisimager":
         first = payload.shots[0]
-        text = export_seisimager_picks(
+        text = await run_in_threadpool(
+            export_seisimager_picks,
             first.shot_x_m,
             first.receiver_x_m,
             [(t / 1000.0) if t is not None else None for t in first.pick_times_ms],
@@ -1299,7 +1311,7 @@ async def export_picks_interop_endpoint(payload: ExportPicksRequest) -> Response
         )
         for s in payload.shots
     ]
-    sgt_text = export_sgt_picks(records)
+    sgt_text = await run_in_threadpool(export_sgt_picks, records)
     return Response(
         content=sgt_text.encode("utf-8"),
         media_type="text/plain; charset=utf-8",
@@ -1360,7 +1372,8 @@ async def model_survey_line_endpoint(payload: SurveyLineRequest) -> SurveyLineRe
         )
         for s in payload.shots
     ]
-    rec_pairs = check_reciprocal_times(
+    rec_pairs = await run_in_threadpool(
+        check_reciprocal_times,
         line_shots,
         tolerance_ms=payload.reciprocal_tolerance_ms,
     )
@@ -1369,10 +1382,30 @@ async def model_survey_line_endpoint(payload: SurveyLineRequest) -> SurveyLineRe
 
     if payload.run_plus_minus:
         sorted_shots = sorted(line_shots, key=lambda s: s.shot_x_m)
+        # Prefer widest mutually-covering shot pair (handles roll-along & far off-end shots)
+        best_pair: tuple[LineShot, LineShot] = (sorted_shots[0], sorted_shots[-1])
+        best_span = -1.0
+        for i_s in range(len(sorted_shots)):
+            for j_s in range(i_s + 1, len(sorted_shots)):
+                sa, sb = sorted_shots[i_s], sorted_shots[j_s]
+                if (
+                    float(np.min(sa.receiver_x_m)) - 6.0
+                    <= sb.shot_x_m
+                    <= float(np.max(sa.receiver_x_m)) + 6.0
+                ) and (
+                    float(np.min(sb.receiver_x_m)) - 6.0
+                    <= sa.shot_x_m
+                    <= float(np.max(sb.receiver_x_m)) + 6.0
+                ):
+                    span = abs(sb.shot_x_m - sa.shot_x_m)
+                    if span > best_span:
+                        best_span = span
+                        best_pair = (sa, sb)
         try:
-            pm = invert_plus_minus(
-                sorted_shots[0],
-                sorted_shots[-1],
+            pm = await run_in_threadpool(
+                invert_plus_minus,
+                best_pair[0],
+                best_pair[1],
                 wave_type=payload.wave_type,
                 v1_m_s=payload.v1_m_s,
             )

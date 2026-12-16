@@ -68,7 +68,7 @@ SOIL_CLASS_METADATA: dict[TBDY2018SoilClass, tuple[str, str, str]] = {
 class SiteSpecialConditions(BaseModel):
     """Special geotechnical flags from TBDY 2018 Table 16.1 triggering ZE or ZF."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
     # ZF triggers (TBDY 2018 Table 16.1)
     liquefaction_potential: bool = False
@@ -282,14 +282,20 @@ def classify_tbdy2018(
         requires_study = False
 
         if n60_class is not None:
-            if _SOIL_CLASS_RANK[n60_class] > _SOIL_CLASS_RANK[final_class]:
+            # Under TBDY 2018 Table 16.1, (N60)30 > 50 (refusal) does NOT downgrade
+            # rock classes ZA/ZB (where Table 16.1 lists "--" for SPT).
+            n60_applies = not (
+                base_class in (TBDY2018SoilClass.ZA, TBDY2018SoilClass.ZB)
+                and n60_class == TBDY2018SoilClass.ZC
+            )
+            if n60_applies and _SOIL_CLASS_RANK[n60_class] > _SOIL_CLASS_RANK[final_class]:
                 warnings_list.append(
                     f"Conservative override: borehole (N60)30={n60_30:.1f} ({n60_class.value}) "
                     f"is more conservative than Vs30={vs30_m_s:.1f} m/s ({final_class.value})."
                 )
                 final_class = n60_class
                 governing = "n60_30"
-            elif n60_class != base_class:
+            elif n60_applies and n60_class != base_class:
                 warnings_list.append(
                     f"Indicator divergence: Vs30={vs30_m_s:.1f} m/s ({base_class.value}) "
                     f"vs. (N60)30={n60_30:.1f} ({n60_class.value}); retaining conservative "
@@ -297,14 +303,19 @@ def classify_tbdy2018(
                 )
 
         if cu_class is not None:
-            if _SOIL_CLASS_RANK[cu_class] > _SOIL_CLASS_RANK[final_class]:
+            # Under TBDY 2018 Table 16.1, (cu)30 > 250 kPa does NOT downgrade ZA/ZB rock.
+            cu_applies = not (
+                base_class in (TBDY2018SoilClass.ZA, TBDY2018SoilClass.ZB)
+                and cu_class == TBDY2018SoilClass.ZC
+            )
+            if cu_applies and _SOIL_CLASS_RANK[cu_class] > _SOIL_CLASS_RANK[final_class]:
                 warnings_list.append(
                     f"Conservative override: borehole (cu)30={cu_30_kpa:.1f} kPa "
                     f"({cu_class.value}) is more conservative than {final_class.value}."
                 )
                 final_class = cu_class
                 governing = "cu_30_kpa"
-            elif cu_class != base_class:
+            elif cu_applies and cu_class != base_class:
                 warnings_list.append(
                     f"Indicator divergence: Vs30={vs30_m_s:.1f} m/s ({base_class.value}) "
                     f"vs. (cu)30={cu_30_kpa:.1f} kPa ({cu_class.value}); retaining conservative "
@@ -320,6 +331,18 @@ def classify_tbdy2018(
             governing = "special_conditions"
 
     rule, desc_tr, desc_en = SOIL_CLASS_METADATA[final_class]
+    if governing == "n60_30" and n60_30 is not None:
+        rule = (
+            f"(N60)30 = {n60_30:.1f} governs "
+            f"(Table 16.1 {final_class.value}; Vs30={vs30_m_s:.1f} m/s)"
+        )
+    elif governing == "cu_30_kpa" and cu_30_kpa is not None:
+        rule = (
+            f"(cu)30 = {cu_30_kpa:.1f} kPa governs "
+            f"(Table 16.1 {final_class.value}; Vs30={vs30_m_s:.1f} m/s)"
+        )
+    elif governing == "special_conditions" and final_class == TBDY2018SoilClass.ZE:
+        rule = f"Soft-clay ZE override (PI>20, w>=40%, cu<25 kPa; Vs30={vs30_m_s:.1f} m/s)"
     return TBDY2018Classification(
         soil_class=final_class,
         base_vs30_class=base_class,

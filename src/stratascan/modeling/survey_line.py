@@ -196,14 +196,33 @@ def invert_plus_minus(
             "Cannot determine reciprocal time t_AB; shots do not cover each other's positions."
         )
 
-    # 2. Fit 2-layer 1D models on forward & reverse branches to locate refractor segments & V1
-    off_f = np.abs(rx_f - fwd.shot_x_m)
-    off_r = np.abs(rx_r - rev.shot_x_m)
+    # 2. Fit 2-layer 1D models on forward (rx > shot_x) & reverse (rx < shot_x) wings
+    fwd_wing = rx_f > fwd.shot_x_m
+    rev_wing = rx_r < rev.shot_x_m
+    off_f = (
+        np.abs(rx_f[fwd_wing] - fwd.shot_x_m)
+        if int(np.sum(fwd_wing)) >= 4
+        else np.abs(rx_f - fwd.shot_x_m)
+    )
+    tt_f_fit = tt_f[fwd_wing] if int(np.sum(fwd_wing)) >= 4 else tt_f
+    off_r = (
+        np.abs(rx_r[rev_wing] - rev.shot_x_m)
+        if int(np.sum(rev_wing)) >= 4
+        else np.abs(rx_r - rev.shot_x_m)
+    )
+    tt_r_fit = tt_r[rev_wing] if int(np.sum(rev_wing)) >= 4 else tt_r
+
     m_f = fit_refraction_model(
-        off_f, tt_f, wave_type=wave_type, config=RefractionConfig(n_layers=2, trigger_delay_s=0.0)
+        off_f,
+        tt_f_fit,
+        wave_type=wave_type,
+        config=RefractionConfig(n_layers=2, trigger_delay_s=0.0),
     )
     m_r = fit_refraction_model(
-        off_r, tt_r, wave_type=wave_type, config=RefractionConfig(n_layers=2, trigger_delay_s=0.0)
+        off_r,
+        tt_r_fit,
+        wave_type=wave_type,
+        config=RefractionConfig(n_layers=2, trigger_delay_s=0.0),
     )
     v1_est = (
         float(v1_m_s)
@@ -246,25 +265,52 @@ def invert_plus_minus(
     t_minus = tf - tr + t_ab
     t_plus = tf + tr - t_ab
 
-    # Linear regression of t_minus(x) -> slope = 2 / V2_true
-    slope_minus, _ = np.polyfit(gx, t_minus, 1)
+    # Linear regression of t_minus(x) -> slope = 2*cos(theta) / V2_true
+    if len(np.unique(gx)) < 2:
+        raise ValueError(
+            "Plus-Minus inversion requires at least 2 distinct overlapping geophone x-positions."
+        )
+    try:
+        slope_minus = float(np.polyfit(gx, t_minus, 1)[0])
+    except np.linalg.LinAlgError as exc:
+        raise ValueError(f"Degenerate geophone geometry for Plus-Minus regression: {exc}") from exc
     if slope_minus <= 1e-6:
         raise ValueError(
             "Non-positive Minus-time slope; forward/reverse refractor arrivals are inconsistent."
         )
-    v2_true = float(2.0 / slope_minus)
-
-    if v2_true <= v1_est * 1.05:
+    v2_uncorrected = float(2.0 / slope_minus)
+    if v2_uncorrected <= v1_est * 1.05:
         raise ValueError(
-            f"Inverted Plus-Minus V2_true ({v2_true:.1f} m/s) <= V1 ({v1_est:.1f} m/s)."
+            f"Inverted Plus-Minus V2 ({v2_uncorrected:.1f} m/s) <= V1 ({v1_est:.1f} m/s)."
         )
 
-    depth_factor = (v1_est * v2_true) / math.sqrt(v2_true * v2_true - v1_est * v1_est)
-    depths = np.maximum(0.5 * t_plus * depth_factor, 0.0)
+    # Iteratively refine planar dip: dt_minus/dx = 2*cos(theta)/V2, dz_perp/dx = sin(theta)
+    cos_dip = 1.0
+    v2_true = v2_uncorrected
+    depths_perp = np.zeros_like(t_plus)
+    dip_deg = 0.0
+    for _ in range(3):
+        v2_cand = v2_uncorrected * cos_dip
+        if v2_cand <= v1_est * 1.02:
+            break
+        v2_true = float(v2_cand)
+        depth_factor = (v1_est * v2_true) / math.sqrt(v2_true * v2_true - v1_est * v1_est)
+        depths_perp = np.maximum(0.5 * t_plus * depth_factor, 0.0)
+        try:
+            dz_perp_dx = float(np.polyfit(gx, depths_perp, 1)[0])
+        except np.linalg.LinAlgError:
+            dz_perp_dx = 0.0
+        sin_dip = float(np.clip(dz_perp_dx, -0.85, 0.85))
+        dip_rad = math.asin(sin_dip)
+        cos_dip = math.cos(dip_rad)
+        dip_deg = float(math.degrees(dip_rad))
 
-    # Estimate average interface dip angle from linear trend of z(x)
-    dip_slope, _ = np.polyfit(gx, depths, 1)
-    dip_deg = float(math.degrees(math.atan(dip_slope)))
+    depths = depths_perp / max(cos_dip, 0.25)
+    if abs(dip_deg) > 10.0:
+        warnings.append(
+            f"Moderate-to-steep refractor dip ({dip_deg:+.1f} deg); Plus-Minus planar-dip "
+            "approximation should be cross-checked with 2D traveltime tomography."
+        )
 
     return PlusMinusModel(
         wave_type=wave_type,

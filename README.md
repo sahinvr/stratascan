@@ -56,7 +56,7 @@ Pure NumPy/SciPy 1–3 layer slope-intercept / crossover inversion (with a 1D de
 ![StrataScan SH Velocity Model and TBDY 2018 Gauge](docs/assets/ui_sh_tbdy_gauge.png)
 
 ### 3. Synthetic-to-Field (dev-ref) Verification vs. Human Expert GT & 2-Page PDF Export
-Headless Matplotlib Agg high-resolution rendering with soft-clipped (`tanh`) display gain—keeping `0–70 ms` pre-arrival silence crisp while revealing the faint (`0.8–3.8%` peak) far-offset refracted head waves with overlaid **STA/LTA**, **Maeda AIC**, and confidence-coded **Hybrid+Physics** final picks (evaluated against Refrapy `.sgt` Human Expert GT: `AIC+Physics` **MAE = 1.41 ms · RMSE = 1.97 ms**; `Hybrid+Physics` **MAE = 2.96 ms · RMSE = 4.77 ms**). Both seismogram and 2D velocity-depth figures embed directly into a pure-Python `fpdf2` + `DejaVuSans` 2-page printable English/Turkish PDF engineering report.
+Headless Matplotlib Agg high-resolution rendering with soft-clipped (`tanh`) display gain—keeping `0–70 ms` pre-arrival silence crisp while revealing the faint (`0.8–3.8%` peak) far-offset refracted head waves with overlaid **STA/LTA**, **Maeda AIC**, and confidence-coded **Hybrid+Physics** final picks (evaluated against Refrapy `.sgt` Human Expert GT on Shot 1: `AIC+Physics` **MAE = 1.79 ms**; `Hybrid+Physics` **MAE = 2.96 ms**). Both seismogram and 2D velocity-depth figures embed directly into a pure-Python `fpdf2` + `DejaVuSans` 2-page printable English/Turkish PDF engineering report.
 
 ![StrataScan Real-Field Processed Seismogram and Algorithm Overlays](docs/assets/seismogram_300dpi.png)
 
@@ -174,14 +174,14 @@ Evaluated across both bundled MIT Refrapy Ex2 SEG-2 shots (`45` human `.sgt` pic
 
 #### Expanded 4-Site Real-Field Generalization Summary (20 Shots, 453 Human GT Traces, MIT Datasets)
 
-Zero real-field waveforms were used in training; evaluated across 4 independent open-source MIT refraction sites (`Refrapy Ex1`, `graphSEG2 FG2019`, `Refrapy Ex2` all 9 shots, and `graphSEG2 Ex` 3 aligned shots):
+Zero real-field waveforms were used in training; evaluated across 4 independent open-source MIT refraction sites (`Refrapy Ex1`, `graphSEG2 FG2019`, `Refrapy Ex2` all 9 shots, and `graphSEG2 Ex` 3 aligned shots; reproducible multi-site harness in `benchmarks/eval_real_field_4sites.py`):
 
 | Site (Sampling / Shots) | GT Traces | `STA/LTA` | `AIC` | `LightGBM` | `AIC+Physics` | `Hybrid+Physics` | Best Mode |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
 | `Refrapy Ex1` (8 kHz · 5 shots) | 120 | 2.66 ms | 2.91 ms | 2.41 ms | 2.22 ms | **1.53 ms** (`76.7%` ≤2ms) | **Hybrid+Physics** |
 | `graphSEG2 FG2019` (16 kHz · 3 shots) | 72 | 3.74 ms | 4.86 ms | 3.43 ms | 1.80 ms | **1.77 ms** (`70.8%` ≤2ms) | **Hybrid+Physics** |
 | `Refrapy Ex2` (4 kHz · 9 shots) | 207 | 11.49 ms | 16.41 ms | 8.21 ms | **3.37 ms** | 3.89 ms | **AIC+Physics** |
-| `graphSEG2 Ex` (8 kHz · 3 shots) | 54 | 1.33 ms | 3.91 ms | 5.29 ms | 3.31 ms | 4.83 ms | STA/LTA+Physics (`3.15 ms`) |
+| `graphSEG2 Ex` (8 kHz · 3 shots) | 54 | **1.33 ms** | 3.91 ms | 5.29 ms | 3.31 ms | 4.83 ms | Raw `STA/LTA` (`1.33 ms`; physics filter degraded `+1.82 ms`) |
 | **Grand Total (4 Sites · 20 Shots)** | **453** | **6.69 ms** | **9.50 ms** | **5.57 ms** | **2.81 ms** (`85.8%` ≤5ms) | **3.04 ms** (`51.0%` ≤2ms) | **AIC+Physics / Hybrid+Physics** |
 
 ### 5. Measured FastAPI Latency & GZip Wire Size

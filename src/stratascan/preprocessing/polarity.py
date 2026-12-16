@@ -29,32 +29,44 @@ def _estimate_global_lag(
     *,
     max_lag_samples: int,
 ) -> int:
-    """Estimate integer trigger lag aligning `-neg` onto `pos` via normalized cross-correlation."""
+    """Estimate integer trigger lag aligning `neg` onto `pos` via per-trace normalized NCC.
+
+    Evaluates `|corr(pos, neg)|` on trace-normalized waveforms so that:
+    - Near-offset high-amplitude traces do not dominate the correlation sum, and
+    - Even when common-mode P-wave leakage exceeds SH energy (making `pos` and `neg`
+      positively correlated), the lag aligns the true trigger time rather than shifting
+      by half a P-wave period and amplifying P-wave leakage.
+    """
     if max_lag_samples <= 0:
         return 0
     n_samples = pos.shape[1]
     if n_samples <= 2 * max_lag_samples + 4:
         return 0
 
+    # Per-trace RMS normalization so all offsets contribute equally
+    rms_p = np.sqrt(np.mean(pos * pos, axis=1, keepdims=True))
+    rms_n = np.sqrt(np.mean(neg * neg, axis=1, keepdims=True))
+    pos_n = np.where(rms_p > 1e-12, pos / np.maximum(rms_p, 1e-12), 0.0)
+    neg_n = np.where(rms_n > 1e-12, neg / np.maximum(rms_n, 1e-12), 0.0)
+
     best_lag = 0
-    best_corr = -float("inf")
-    inv_neg = -neg
+    best_abs_corr = -1.0
     for lag in range(-max_lag_samples, max_lag_samples + 1):
         if lag == 0:
-            a = pos
-            b = inv_neg
+            a = pos_n
+            b = neg_n
         elif lag > 0:
-            a = pos[:, lag:]
-            b = inv_neg[:, :-lag]
+            a = pos_n[:, lag:]
+            b = neg_n[:, :-lag]
         else:
             s = -lag
-            a = pos[:, :-s]
-            b = inv_neg[:, s:]
+            a = pos_n[:, :-s]
+            b = neg_n[:, s:]
         num = float(np.sum(a * b))
         den = float(np.sqrt(np.sum(a * a) * np.sum(b * b)))
-        corr = num / den if den > 1e-18 else 0.0
-        if corr > best_corr:
-            best_corr = corr
+        abs_corr = abs(num / den) if den > 1e-18 else 0.0
+        if abs_corr > best_abs_corr:
+            best_abs_corr = abs_corr
             best_lag = lag
     return best_lag
 
@@ -98,6 +110,11 @@ def combine_sh_polarity_gathers(
             f"SH polarity pair sampling-rate mismatch: {gather_pos.sampling_rate_hz} Hz vs "
             f"{gather_neg.sampling_rate_hz} Hz."
         )
+    if abs(gather_pos.start_time_s - gather_neg.start_time_s) > (0.5 / gather_pos.sampling_rate_hz):
+        raise SeismicValidationError(
+            f"SH polarity pair start_time_s mismatch: {gather_pos.start_time_s:.6f} s vs "
+            f"{gather_neg.start_time_s:.6f} s."
+        )
 
     n_samples = min(gather_pos.n_samples, gather_neg.n_samples)
     if n_samples < 8:
@@ -137,8 +154,9 @@ def combine_sh_polarity_gathers(
     e_sh = float(np.sum(sh_traces * sh_traces))
     e_p = float(np.sum(p_stack * p_stack))
     p_to_sh_ratio = e_p / max(e_sh, 1e-18)
-    # Effective energy gain of SH differential stack over common-mode P component
-    p_supp_db = float(10.0 * np.log10(max(e_sh, 1e-18) / max(e_p, 1e-18)))
+    # SH-to-P differential energy separation in dB (clamped to [-60, +60] dB)
+    raw_db = 10.0 * np.log10(max(e_sh, 1e-18) / max(e_p, 1e-18))
+    p_supp_db = float(np.clip(raw_db, -60.0, 60.0))
 
     if lag_samples != 0:
         warnings.append(

@@ -380,6 +380,8 @@ def _clear_condition_and_empirical_keys() -> None:
         "cond_ze_pi",
         "cond_ze_w",
         "cond_ze_cu",
+        "cond_n60_30",
+        "cond_cu_30",
     ]
     for key in cond_keys:
         st.session_state.pop(key, None)
@@ -833,6 +835,8 @@ def main() -> None:
                     allow_emp_vs if wave_type == "P" else False,
                     emp_ratio if (wave_type == "P" and allow_emp_vs) else None,
                     site_id_val,
+                    n60_30_val,
+                    cu_30_val,
                     special_conds,
                 ],
                 sort_keys=True,
@@ -1421,6 +1425,8 @@ def main() -> None:
                     trigger_delay_val,
                     allow_emp_vs,
                     emp_ratio,
+                    n60_30_val,
+                    cu_30_val,
                     special_conds,
                 ],
                 sort_keys=True,
@@ -1441,34 +1447,44 @@ def main() -> None:
             type="primary",
             key="btn_generate_exports",
         )
-        # Build verifiable .stratascan.json audit manifest (B4)
-        input_sha = compute_bytes_sha256(
-            upload_bytes if upload_bytes is not None else source_signature.encode("utf-8")
-        )
-        audit_session = build_project_session(
-            input_filename=str(active_pick["source_name"]),
-            input_sha256=input_sha,
-            site_id=site_id_val,
-            wave_type=wave_type,
-            picker_mode=picker_mode,
-            filters=filters_dict,
-            manual_overrides_ms=overrides,
-            muted_traces=muted,
-            model_summary=(
-                {
-                    "n_layers": current_model["n_layers"],
-                    "rmse_ms": current_model["rmse_ms"],
-                    "resolved_depth_m": current_model["resolved_depth_m"],
-                }
-                if current_model is not None
-                else {}
-            ),
-            tbdy_soil_class=(
-                str(current_report["report"]["classification"]["soil_class"])
-                if current_report is not None
-                else None
-            ),
-        )
+        # Build/cache verifiable .stratascan.json audit manifest (B4) so PDF & JSON share SHA-256
+        audit_cache: dict[str, Any] = st.session_state.setdefault("audit_session_cache", {})
+        if pdf_cache_key not in audit_cache:
+            input_sha = compute_bytes_sha256(
+                upload_bytes if upload_bytes is not None else source_signature.encode("utf-8")
+            )
+            audit_cache[pdf_cache_key] = build_project_session(
+                input_filename=str(active_pick["source_name"]),
+                input_sha256=input_sha,
+                site_id=site_id_val,
+                wave_type=wave_type,
+                picker_mode=picker_mode,
+                filters=filters_dict,
+                manual_overrides_ms=overrides,
+                muted_traces=muted,
+                model_summary=(
+                    {
+                        "n_layers": current_model["n_layers"],
+                        "rmse_ms": current_model["rmse_ms"],
+                        "resolved_depth_m": current_model["resolved_depth_m"],
+                        "vs30_m_s": (
+                            current_report["report"]["vs30_m_s"]
+                            if current_report is not None
+                            else None
+                        ),
+                        "n60_30": n60_30_val,
+                        "cu_30_kpa": cu_30_val,
+                    }
+                    if current_model is not None
+                    else {}
+                ),
+                tbdy_soil_class=(
+                    str(current_report["report"]["classification"]["soil_class"])
+                    if current_report is not None
+                    else None
+                ),
+            )
+        audit_session = audit_cache[pdf_cache_key]
 
         if trigger_export:
             if png_bytes is None:
@@ -1630,18 +1646,19 @@ def main() -> None:
                                 ],
                             }
                         )
-                        st.session_state["b1_export_txt"] = exp_txt
+                        st.session_state["b1_export_state"] = (active_key, exp_fmt, exp_txt)
                     except (APIConnectionError, APIRequestError) as exc:
                         st.error(str(exc))
-                if st.session_state.get("b1_export_txt"):
+                exp_state = st.session_state.get("b1_export_state")
+                if exp_state and exp_state[0] == active_key and exp_state[1] == exp_fmt:
                     ext = "sgt" if exp_fmt == "sgt" else "txt"
                     st.download_button(
                         f"Download .{ext}",
-                        data=str(st.session_state["b1_export_txt"]).encode("utf-8"),
+                        data=str(exp_state[2]).encode("utf-8"),
                         file_name=f"{site_id_val}_picks.{ext}",
                         mime="text/plain",
                     )
-                    st.code(str(st.session_state["b1_export_txt"])[:1200], language="text")
+                    st.code(str(exp_state[2])[:1200], language="text")
             with b1_c2:
                 default_vs_txt = "thickness_m,vs_m_s\n5.0,220.0\n25.0,450.0\n0.0,900.0"
                 vs_txt = st.text_area(

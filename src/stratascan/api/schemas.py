@@ -352,7 +352,7 @@ class PDFReportRequest(BaseModel):
     n60_30: float | None = Field(default=None, ge=0.0)
     cu_30_kpa: float | None = Field(default=None, ge=0.0)
     special_conditions: SiteSpecialConditions = Field(default_factory=SiteSpecialConditions)
-    audit_digest: str | None = Field(default=None, max_length=128)
+    audit_digest: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{12,64}$")
     seismogram_png_b64: str | None = Field(default=None, max_length=10_000_000)
 
 
@@ -366,6 +366,14 @@ class ShotPicksInput(BaseModel):
     receiver_x_m: list[float] = Field(min_length=1, max_length=4096)
     receiver_y_m: list[float] | None = Field(default=None, max_length=4096)
     pick_times_ms: list[float | None] = Field(min_length=1, max_length=4096)
+
+    @model_validator(mode="after")
+    def _validate_lengths(self) -> ShotPicksInput:
+        if len(self.receiver_x_m) != len(self.pick_times_ms):
+            raise ValueError("receiver_x_m and pick_times_ms must have matching lengths.")
+        if self.receiver_y_m is not None and len(self.receiver_y_m) != len(self.receiver_x_m):
+            raise ValueError("receiver_y_m must match receiver_x_m length.")
+        return self
 
 
 class ExportPicksRequest(BaseModel):
@@ -414,6 +422,12 @@ class SurveyLineShotInput(BaseModel):
     shot_x_m: float
     receiver_x_m: list[float] = Field(min_length=3, max_length=4096)
     pick_times_ms: list[float | None] = Field(min_length=3, max_length=4096)
+
+    @model_validator(mode="after")
+    def _validate_lengths(self) -> SurveyLineShotInput:
+        if len(self.receiver_x_m) != len(self.pick_times_ms):
+            raise ValueError("receiver_x_m and pick_times_ms must have matching lengths.")
+        return self
 
 
 class SurveyLineRequest(BaseModel):

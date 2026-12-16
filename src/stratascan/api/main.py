@@ -320,7 +320,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(router)
 
     # Register ASGI middleware bottom-up so CORSMiddleware stays outermost (wraps 413/500)
-    max_body_bytes = int((max(cfg.max_upload_mb, cfg.max_pdf_image_mb * 2.0) + 4.0) * 1024 * 1024)
+    # Allow 2x max_upload_mb for dual-shot SH +/- polarity uploads on /api/v1/pick/sh-polarity
+    max_body_bytes = int(
+        (max(cfg.max_upload_mb * 2.0, cfg.max_pdf_image_mb * 2.0) + 4.0) * 1024 * 1024
+    )
     application.add_middleware(GZipMiddleware, minimum_size=1024)
     application.add_middleware(MaxBodySizeMiddleware, max_body_bytes=max_body_bytes)
     application.add_middleware(

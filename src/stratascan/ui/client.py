@@ -196,8 +196,8 @@ class StrataScanAPIClient:
                 resp = client.post(
                     "/api/v1/pick/sh-polarity",
                     files={
-                        "pos_file": (pos_filename, pos_bytes, "application/octet-stream"),
-                        "neg_file": (neg_filename, neg_bytes, "application/octet-stream"),
+                        "file_pos": (pos_filename, pos_bytes, "application/octet-stream"),
+                        "file_neg": (neg_filename, neg_bytes, "application/octet-stream"),
                     },
                     data={"options": json.dumps(options or {})},
                 )
