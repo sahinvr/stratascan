@@ -1713,22 +1713,24 @@ def main() -> None:
             if st.button("Run Reciprocal QC & Plus-Minus", key="b3_btn"):
                 try:
                     sl_res = client.survey_line(json.loads(line_json))
-                    st.dataframe(pd.DataFrame(sl_res["reciprocal_qc"]), use_container_width=True)
+                    st.dataframe(
+                        pd.DataFrame(sl_res["reciprocal_checks"]), use_container_width=True
+                    )
                     pm = sl_res.get("plus_minus")
                     if pm is not None:
+                        depths = pm["depth_profile_m"]
+                        mean_d = float(np.mean(depths)) if depths else 0.0
                         st.success(
                             f"V1 = {pm['v1_m_s']:.1f} m/s · "
                             f"V2_true = {pm['v2_true_m_s']:.1f} m/s · "
-                            f"Dip = {pm['dip_angle_deg']:.2f}° · "
-                            f"Mean Depth = {pm['mean_depth_m']:.2f} m"
+                            f"Dip = {pm['estimated_dip_deg']:.2f}° · "
+                            f"Mean Depth = {mean_d:.2f} m"
                         )
                         st.dataframe(
                             pd.DataFrame(
                                 {
-                                    "x_m": pm["receiver_x_m"],
-                                    "depth_m": pm["refractor_depths_m"],
-                                    "t_plus_ms": pm["t_plus_ms"],
-                                    "t_minus_ms": pm["t_minus_ms"],
+                                    "x_m": pm["geophone_x_m"],
+                                    "depth_m": depths,
                                 }
                             ),
                             use_container_width=True,

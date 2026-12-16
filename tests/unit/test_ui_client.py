@@ -35,7 +35,7 @@ def test_api_client_success_endpoints_and_picker_mode() -> None:
         if request.url.path == "/api/v1/pick/sh-polarity":
             return httpx.Response(200, json={"source_name": "sh_stack", "n_traces": 12})
         if request.url.path == "/api/v1/model/survey-line":
-            return httpx.Response(200, json={"reciprocal_qc": [], "plus_minus": None})
+            return httpx.Response(200, json={"reciprocal_checks": [], "plus_minus": None})
         return httpx.Response(404, json={"message": "not found", "error_code": "not_found"})
 
     client = StrataScanAPIClient(
@@ -78,7 +78,7 @@ def test_api_client_success_endpoints_and_picker_mode() -> None:
         neg_filename="n.sg2",
     )
     assert pol["n_traces"] == 12
-    assert client.survey_line({"shots": []})["reciprocal_qc"] == []
+    assert client.survey_line({"shots": []})["reciprocal_checks"] == []
 
 
 def test_api_client_error_mapping() -> None:
