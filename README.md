@@ -216,7 +216,7 @@ Measured locally on v0.3.1 via FastAPI `TestClient` (15 iterations after 2 warmu
 
 ## Quick Start
 
-> 📖 **Turkish User Guide / Türkçe Kullanım Kılavuzu:** For a complete step-by-step manual covering every sidebar control, tab, QC badge, HIL workflow, export format, and troubleshooting, see [`USER_GUIDE.md`](USER_GUIDE.md).
+> 📖 **User Guide / Kullanım Kılavuzu:** Step-by-step UI, parameter, workflow & troubleshooting manual — [**English (`USER_GUIDE.md`)**](USER_GUIDE.md) · [**Türkçe (`USER_GUIDE.tr.md`)**](USER_GUIDE.tr.md).
 
 ### Option 1 — Local Python 3.11+
 
@@ -296,7 +296,8 @@ curl -s -X POST http://127.0.0.1:8000/api/v1/pick \
 stratascan/
 ├── .github/workflows/ci.yml        # GitHub Actions CI (3.11/3.12, ruff, mypy, pytest >=80%, wheel isolation, docker-smoke)
 ├── .streamlit/config.toml          # Technical light seismic workstation theme
-├── USER_GUIDE.md                   # Comprehensive Turkish UI, parameter, workflow & troubleshooting manual
+├── USER_GUIDE.md                   # Comprehensive English UI, parameter, workflow & troubleshooting manual
+├── USER_GUIDE.tr.md                # Comprehensive Turkish UI, parameter, workflow & troubleshooting manual (Türkçe Kılavuz)
 ├── Dockerfile & docker-compose.yml # Multi-target (api/ui/demo) non-root python:3.11-slim + libgomp1 + HEALTHCHECK
 ├── scripts/start_demo.sh           # Single-container launcher for Spaces / Render
 ├── data/sample/                    # Bundled SEG-Y, Refrapy Ex2 Shot 1 & Shot 10 SEG-2 + .sgt (<900 KB) + ATTRIBUTION.md
